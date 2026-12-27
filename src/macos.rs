@@ -1,0 +1,352 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[cfg(target_os = "macos")]
+use objc2_app_kit::{
+    NSApplication, NSApplicationActivationPolicy, NSFloatingWindowLevel, NSPasteboard,
+    NSPasteboardTypePNG, NSPasteboardWriting, NSWindowCollectionBehavior,
+};
+#[cfg(target_os = "macos")]
+use objc2_foundation::{NSArray, NSString, NSURL};
+
+pub const LAUNCH_AGENT_LABEL: &str = "com.clipmind.app";
+
+/// Ensures a directory exists and restricts permissions to owner-only (0700) on Unix.
+pub fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = fs::Permissions::from_mode(0o700);
+        let _ = fs::set_permissions(path, perms);
+    }
+    Ok(())
+}
+
+/// Fast, zero-copy macOS pasteboard change counter.
+/// Increments every time any application writes to the system clipboard.
+#[cfg(target_os = "macos")]
+pub fn pasteboard_change_count() -> isize {
+    let pb = NSPasteboard::generalPasteboard();
+    pb.changeCount()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn pasteboard_change_count() -> isize {
+    0
+}
+
+/// Reads native PNG bytes directly from the macOS pasteboard when available.
+/// This avoids decoding huge Retina screenshots to raw RGBA and re-encoding them,
+/// making screenshot capture ~10x faster with much lower RAM usage.
+#[cfg(target_os = "macos")]
+pub fn read_pasteboard_png(max_bytes: usize) -> Option<Vec<u8>> {
+    let pb = NSPasteboard::generalPasteboard();
+    let data = pb.dataForType(unsafe { NSPasteboardTypePNG })?;
+    let len = data.len();
+    if len == 0 || len > max_bytes {
+        return None;
+    }
+    Some(data.to_vec())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn read_pasteboard_png(_max_bytes: usize) -> Option<Vec<u8>> {
+    None
+}
+
+/// Checks whether the macOS pasteboard currently exposes PNG image data (even if > max_bytes).
+#[cfg(target_os = "macos")]
+pub fn pasteboard_png_len() -> Option<usize> {
+    let pb = NSPasteboard::generalPasteboard();
+    pb.dataForType(unsafe { NSPasteboardTypePNG }).map(|d| d.len())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn pasteboard_png_len() -> Option<usize> {
+    None
+}
+
+/// Configures ClipMind's macOS window(s) to appear across all Spaces and float
+/// cleanly on top of fullscreen apps without kicking you out of fullscreen.
+#[cfg(target_os = "macos")]
+pub fn configure_fullscreen_overlay() {
+    if let Some(mtm) = objc2::MainThreadMarker::new() {
+        let app = NSApplication::sharedApplication(mtm);
+        let behavior = NSWindowCollectionBehavior::CanJoinAllSpaces
+            | NSWindowCollectionBehavior::FullScreenAuxiliary
+            | NSWindowCollectionBehavior::Stationary;
+        let windows = app.windows();
+        for window in windows.iter() {
+            window.setCollectionBehavior(behavior);
+            window.setLevel(NSFloatingWindowLevel);
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn configure_fullscreen_overlay() {}
+
+/// Brings ClipMind's window straight to the front, including over fullscreen apps.
+#[cfg(target_os = "macos")]
+pub fn bring_to_front_over_fullscreen() {
+    if let Some(mtm) = objc2::MainThreadMarker::new() {
+        let app = NSApplication::sharedApplication(mtm);
+        let behavior = NSWindowCollectionBehavior::CanJoinAllSpaces
+            | NSWindowCollectionBehavior::FullScreenAuxiliary
+            | NSWindowCollectionBehavior::Stationary;
+        let windows = app.windows();
+        for window in windows.iter() {
+            window.setCollectionBehavior(behavior);
+            window.setLevel(NSFloatingWindowLevel);
+            window.orderFrontRegardless();
+        }
+        #[allow(deprecated)]
+        app.activateIgnoringOtherApps(true);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn bring_to_front_over_fullscreen() {}
+
+/// Sets ClipMind's macOS activation policy.
+#[cfg(target_os = "macos")]
+pub fn set_regular_policy() {
+    if let Some(mtm) = objc2::MainThreadMarker::new() {
+        let app = NSApplication::sharedApplication(mtm);
+        let _ = app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn set_regular_policy() {}
+
+/// Returns true if macOS currently considers ClipMind the active (frontmost) application.
+#[cfg(target_os = "macos")]
+pub fn is_app_active() -> bool {
+    if let Some(mtm) = objc2::MainThreadMarker::new() {
+        let app = NSApplication::sharedApplication(mtm);
+        return app.isActive();
+    }
+    false
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn is_app_active() -> bool {
+    false
+}
+
+/// Deactivates/hides the app cleanly when closing to the menu bar.
+#[cfg(target_os = "macos")]
+pub fn hide_app() {
+    if let Some(mtm) = objc2::MainThreadMarker::new() {
+        let app = NSApplication::sharedApplication(mtm);
+        app.hide(None);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn hide_app() {}
+
+/// Unhides the app cleanly (used when reopening via Dock icon, hotkey, or tray menu).
+#[cfg(target_os = "macos")]
+pub fn unhide_app() {
+    if let Some(mtm) = objc2::MainThreadMarker::new() {
+        let app = NSApplication::sharedApplication(mtm);
+        app.unhide(None);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn unhide_app() {}
+
+/// Opens a directory in Finder.
+pub fn reveal_folder(path: &Path) {
+    let _ = Command::new("open").arg(path).spawn();
+}
+
+/// Path to the user's macOS LaunchAgent plist for ClipMind.
+pub fn launch_agent_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(
+        PathBuf::from(home)
+            .join("Library")
+            .join("LaunchAgents")
+            .join(format!("{LAUNCH_AGENT_LABEL}.plist")),
+    )
+}
+
+pub fn is_launch_at_login_enabled() -> bool {
+    launch_agent_path().is_some_and(|p| p.exists())
+}
+
+pub fn set_launch_at_login(enabled: bool) -> Result<(), String> {
+    let path = launch_agent_path().ok_or_else(|| "Could not determine HOME directory".to_string())?;
+    if !enabled {
+        if path.exists() {
+            fs::remove_file(&path).map_err(|e| format!("Failed to remove LaunchAgent: {e}"))?;
+        }
+        return Ok(());
+    }
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| "Invalid LaunchAgents path".to_string())?;
+    fs::create_dir_all(parent).map_err(|e| format!("Failed to create LaunchAgents dir: {e}"))?;
+
+    // Prefer the installed /Applications bundle path so LaunchAgent stays valid across rebuilds.
+    let installed_exe = PathBuf::from("/Applications/ClipMind.app/Contents/MacOS/clipmind");
+    let exe = if installed_exe.exists() {
+        installed_exe
+    } else {
+        std::env::current_exe().map_err(|e| format!("Failed to find executable path: {e}"))?
+    };
+    let exe_str = exe.to_string_lossy();
+    let plist = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{LAUNCH_AGENT_LABEL}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{}</string>
+        <string>--background</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <false/>
+    <key>LimitLoadToSessionType</key>
+    <string>Aqua</string>
+</dict>
+</plist>
+"#,
+        escape_xml(&exe_str)
+    );
+    fs::write(&path, plist).map_err(|e| format!("Failed to write LaunchAgent plist: {e}"))?;
+    Ok(())
+}
+
+fn escape_xml(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// Writes an ordered list of local file URLs to the macOS pasteboard so Finder,
+/// Messages, WhatsApp, Slack, Mail, Notes, Preview, and browsers accept multi-file Cmd+V paste.
+#[cfg(target_os = "macos")]
+pub fn write_file_urls_to_pasteboard(paths: &[PathBuf]) -> Result<(), String> {
+    use objc2::rc::Retained;
+    use objc2::runtime::ProtocolObject;
+
+    if paths.is_empty() {
+        return Err("No files selected to copy".to_string());
+    }
+
+    let pb = NSPasteboard::generalPasteboard();
+    pb.clearContents();
+
+    let mut objects: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> =
+        Vec::with_capacity(paths.len());
+    for path in paths {
+        let path_str = path.to_string_lossy();
+        let ns_path = NSString::from_str(&path_str);
+        let url = NSURL::fileURLWithPath(&ns_path);
+        objects.push(ProtocolObject::from_retained(url));
+    }
+
+    let array = NSArray::from_retained_slice(&objects);
+    if pb.writeObjects(&array) {
+        Ok(())
+    } else {
+        Err("macOS pasteboard rejected the bundled files".to_string())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn write_file_urls_to_pasteboard(_paths: &[PathBuf]) -> Result<(), String> {
+    Err("Multi-file pasteboard bundle copy is only supported on macOS".to_string())
+}
+
+/// Loads the embedded ClipMind app icon (256x256 RGBA) so the Dock & Cmd+Tab icon
+/// matches `/Applications/ClipMind.app` identically.
+pub fn load_app_icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
+    const ICON_PNG: &[u8] = include_bytes!("../assets/icon_256.png");
+    let img = image::load_from_memory_with_format(ICON_PNG, image::ImageFormat::Png)
+        .ok()?
+        .to_rgba8();
+    let (w, h) = img.dimensions();
+    Some((img.into_raw(), w, h))
+}
+
+/// Generates a crisp 22x22 RGBA clipboard icon for the macOS menu bar tray (template-style).
+pub fn build_tray_icon_rgba() -> (Vec<u8>, u32, u32) {
+    let size: u32 = 32;
+    let mut buf = vec![0u8; (size * size * 4) as usize];
+
+    let set_px = |buf: &mut [u8], x: u32, y: u32, a: u8| {
+        if x < size && y < size {
+            let idx = ((y * size + x) * 4) as usize;
+            buf[idx] = 240;
+            buf[idx + 1] = 244;
+            buf[idx + 2] = 255;
+            buf[idx + 3] = a;
+        }
+    };
+
+    // Draw clipboard body outline (rounded rect)
+    for y in 7..27 {
+        for x in 7..25 {
+            let on_left = x == 7 || x == 8;
+            let on_right = x == 23 || x == 24;
+            let on_top = y == 7 || y == 8;
+            let on_bottom = y == 25 || y == 26;
+
+            // Skip outer corners for rounded look
+            let corner = (x <= 8 || x >= 23) && (y <= 8 || y >= 25);
+            if corner && ((x == 7 || x == 24) && (y == 7 || y == 26)) {
+                continue;
+            }
+            if on_left || on_right || on_top || on_bottom {
+                // Make gap at top center for clip
+                if on_top && (12..20).contains(&x) {
+                    continue;
+                }
+                set_px(&mut buf, x, y, 255);
+            }
+        }
+    }
+
+    // Draw top clip tab
+    for y in 4..10 {
+        for x in 12..20 {
+            if y == 4 || y == 5 || y == 8 || y == 9 || x == 12 || x == 13 || x == 18 || x == 19 {
+                let corner = (x == 12 || x == 19) && (y == 4 || y == 9);
+                if !corner {
+                    set_px(&mut buf, x, y, 255);
+                }
+            }
+        }
+    }
+
+    // Draw 3 clean lines inside clipboard
+    for x in 12..20 {
+        set_px(&mut buf, x, 13, 235);
+        set_px(&mut buf, x, 14, 180);
+        set_px(&mut buf, x, 17, 235);
+        set_px(&mut buf, x, 18, 180);
+    }
+    for x in 12..17 {
+        set_px(&mut buf, x, 21, 235);
+        set_px(&mut buf, x, 22, 180);
+    }
+
+    (buf, size, size)
+}

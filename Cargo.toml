@@ -1,0 +1,27 @@
+[package]
+name = "clipmind"
+version = "0.1.0"
+edition = "2024"
+description = "Lightweight, privacy-first clipboard history manager for macOS"
+
+[dependencies]
+arboard = "3.7"
+chrono = "0.4"
+directories = "6.0"
+eframe = "0.38"
+global-hotkey = "0.11"
+image = { version = "0.25", default-features = false, features = ["png"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+sha2 = "0.11"
+tray-icon = "0.29"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = ["NSPasteboard", "NSApplication", "NSRunningApplication", "NSWindow"] }
+objc2-foundation = { version = "0.3", features = ["NSArray", "NSData", "NSString", "NSURL"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

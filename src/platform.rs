@@ -153,7 +153,7 @@ pub fn is_launch_at_login_enabled() -> bool {
         let status = RegQueryValueExW(
             hkey,
             value_name.as_ptr(),
-            std::ptr::null_mut(),
+            std::ptr::null(),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             &mut data_len,
@@ -240,11 +240,12 @@ pub fn set_launch_at_login(_enabled: bool) -> Result<(), String> {
 /// so Explorer, WhatsApp, Slack, Teams, Discord, Mail, and browsers accept multi-file Ctrl+V paste.
 #[cfg(target_os = "windows")]
 pub fn write_file_urls_to_pasteboard(paths: &[PathBuf]) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::GlobalFree;
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
     };
     use windows_sys::Win32::System::Memory::{
-        GlobalAlloc, GlobalFree, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
+        GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
     };
     use windows_sys::Win32::System::Ole::CF_HDROP;
     use windows_sys::Win32::UI::Shell::DROPFILES;

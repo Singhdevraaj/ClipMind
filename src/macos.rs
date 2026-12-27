@@ -4,8 +4,8 @@ use std::process::Command;
 
 #[cfg(target_os = "macos")]
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSFloatingWindowLevel, NSPasteboard,
-    NSPasteboardTypePNG, NSPasteboardWriting, NSWindowCollectionBehavior,
+    NSApplication, NSApplicationActivationPolicy, NSPasteboard, NSPasteboardTypePNG,
+    NSPasteboardWriting, NSStatusWindowLevel, NSWindowCollectionBehavior,
 };
 #[cfg(target_os = "macos")]
 use objc2_foundation::{NSArray, NSString, NSURL};
@@ -69,7 +69,8 @@ pub fn pasteboard_png_len() -> Option<usize> {
 }
 
 /// Configures ClipMind's macOS window(s) to appear across all Spaces and float
-/// cleanly on top of fullscreen apps without kicking you out of fullscreen.
+/// cleanly on top of fullscreen apps (Chrome, VS Code, Antigravity, videos, etc.)
+/// without kicking you out of fullscreen.
 #[cfg(target_os = "macos")]
 pub fn configure_fullscreen_overlay() {
     if let Some(mtm) = objc2::MainThreadMarker::new() {
@@ -80,7 +81,8 @@ pub fn configure_fullscreen_overlay() {
         let windows = app.windows();
         for window in windows.iter() {
             window.setCollectionBehavior(behavior);
-            window.setLevel(NSFloatingWindowLevel);
+            window.setLevel(NSStatusWindowLevel);
+            window.setHidesOnDeactivate(false);
         }
     }
 }
@@ -88,7 +90,7 @@ pub fn configure_fullscreen_overlay() {
 #[cfg(not(target_os = "macos"))]
 pub fn configure_fullscreen_overlay() {}
 
-/// Brings ClipMind's window straight to the front, including over fullscreen apps.
+/// Brings ClipMind's window straight to the front directly over any fullscreen app Space.
 #[cfg(target_os = "macos")]
 pub fn bring_to_front_over_fullscreen() {
     if let Some(mtm) = objc2::MainThreadMarker::new() {
@@ -99,7 +101,9 @@ pub fn bring_to_front_over_fullscreen() {
         let windows = app.windows();
         for window in windows.iter() {
             window.setCollectionBehavior(behavior);
-            window.setLevel(NSFloatingWindowLevel);
+            window.setLevel(NSStatusWindowLevel);
+            window.setHidesOnDeactivate(false);
+            window.makeKeyAndOrderFront(None);
             window.orderFrontRegardless();
         }
         #[allow(deprecated)]
@@ -137,24 +141,35 @@ pub fn is_app_active() -> bool {
     false
 }
 
-/// Deactivates/hides the app cleanly when closing to the menu bar.
+/// Hides the window cleanly using `orderOut` (instead of `NSApplication::hide`)
+/// so reopening over a fullscreen Space never forces macOS to switch back to Desktop 1.
 #[cfg(target_os = "macos")]
 pub fn hide_app() {
     if let Some(mtm) = objc2::MainThreadMarker::new() {
         let app = NSApplication::sharedApplication(mtm);
-        app.hide(None);
+        for window in app.windows().iter() {
+            window.orderOut(None);
+        }
     }
 }
 
 #[cfg(not(target_os = "macos"))]
 pub fn hide_app() {}
 
-/// Unhides the app cleanly (used when reopening via Dock icon, hotkey, or tray menu).
+/// Shows ClipMind's window on the current active Space (including over fullscreen apps).
 #[cfg(target_os = "macos")]
 pub fn unhide_app() {
     if let Some(mtm) = objc2::MainThreadMarker::new() {
         let app = NSApplication::sharedApplication(mtm);
-        app.unhide(None);
+        let behavior = NSWindowCollectionBehavior::CanJoinAllSpaces
+            | NSWindowCollectionBehavior::FullScreenAuxiliary
+            | NSWindowCollectionBehavior::Stationary;
+        for window in app.windows().iter() {
+            window.setCollectionBehavior(behavior);
+            window.setLevel(NSStatusWindowLevel);
+            window.setHidesOnDeactivate(false);
+            window.makeKeyAndOrderFront(None);
+        }
     }
 }
 

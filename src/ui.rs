@@ -1882,7 +1882,12 @@ impl ClipMindApp {
 
                             if let Some(err) = preview.ai_error.as_deref() {
                                 ui.add_space(4.0);
-                                ui.label(RichText::new(err).size(11.0).color(p.accent_red));
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(err).size(11.0).color(p.accent_red),
+                                    )
+                                    .wrap(),
+                                );
                             }
 
                             if let Some(out) = preview.ai_output.clone() {
@@ -2251,13 +2256,20 @@ impl ClipMindApp {
     }
 
     fn render_settings_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, p: &Palette) {
+        let card_outer_w = (ui.available_width() - 44.0).max(260.0);
         egui::ScrollArea::vertical()
             .id_salt("settings_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 Frame::new()
-                    .inner_margin(Margin::symmetric(16, 14))
+                    .inner_margin(Margin {
+                        left: 16,
+                        right: 16,
+                        top: 12,
+                        bottom: 14,
+                    })
                     .show(ui, |ui| {
+                        ui.set_max_width(card_outer_w);
                         // 1. Appearance (Dark / Light / System)
                         settings_card(
                             ui,
@@ -2645,16 +2657,20 @@ impl ClipMindApp {
                                         {
                                             test_clicked = true;
                                         }
-                                        if let Some((ok, msg)) = &self.ai_test_status {
-                                            ui.label(
+                                    });
+                                    if let Some((ok, msg)) = &self.ai_test_status {
+                                        ui.add_space(6.0);
+                                        ui.add(
+                                            egui::Label::new(
                                                 RichText::new(msg).size(11.5).color(if *ok {
                                                     p.accent_green
                                                 } else {
                                                     p.accent_red
                                                 }),
-                                            );
-                                        }
-                                    });
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
                                 } else {
                                     ui.add_space(6.0);
                                     ui.label(
@@ -3296,20 +3312,24 @@ fn settings_card(
     p: &Palette,
     add_contents: impl FnOnce(&mut egui::Ui),
 ) {
+    let inner_w = (ui.available_width() - 28.0).max(200.0);
     Frame::new()
         .fill(p.bg_card)
         .stroke(Stroke::new(1.0, p.border))
         .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::same(14))
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
+            ui.set_width(inner_w);
+            ui.set_max_width(inner_w);
             ui.label(
                 RichText::new(title)
                     .size(14.5)
                     .strong()
                     .color(p.text_primary),
             );
-            ui.label(RichText::new(subtitle).size(11.5).color(p.text_muted));
+            ui.add(
+                egui::Label::new(RichText::new(subtitle).size(11.5).color(p.text_muted)).wrap(),
+            );
             ui.add_space(10.0);
             add_contents(ui);
         });

@@ -4,8 +4,8 @@ use std::path::Path;
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::models::{
-    AppSettings, ClipItem, ClipKind, HistoryFilter, ThemeMode, DEFAULT_MAX_ITEMS, MAX_MAX_ITEMS,
-    MIN_MAX_ITEMS,
+    AiProvider, AppSettings, ClipItem, ClipKind, HistoryFilter, ThemeMode, DEFAULT_MAX_ITEMS,
+    MAX_MAX_ITEMS, MIN_MAX_ITEMS,
 };
 
 pub struct Database {
@@ -387,6 +387,15 @@ impl Database {
         if let Ok(Some(v)) = self.get_setting("auto_skip_secrets") {
             settings.auto_skip_secrets = v == "true";
         }
+        if let Ok(Some(v)) = self.get_setting("ai_provider") {
+            settings.ai_provider = AiProvider::from_db(&v);
+        }
+        if let Ok(Some(v)) = self.get_setting("ai_model") {
+            settings.ai_model = v;
+        }
+        if let Ok(Some(v)) = self.get_setting("ai_base_url") {
+            settings.ai_base_url = v;
+        }
         settings
     }
 
@@ -427,6 +436,9 @@ impl Database {
                 "false"
             },
         );
+        let _ = self.set_setting("ai_provider", settings.ai_provider.as_str());
+        let _ = self.set_setting("ai_model", &settings.ai_model);
+        let _ = self.set_setting("ai_base_url", &settings.ai_base_url);
     }
 }
 

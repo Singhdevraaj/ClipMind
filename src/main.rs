@@ -1,3 +1,4 @@
+mod ai;
 mod classifier;
 mod clipboard;
 mod database;

@@ -10,12 +10,13 @@ use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
+use crate::ai::{self, AiAction, AiRequestConfig};
 use crate::classifier::{self, AutoTag};
 use crate::clipboard::SystemClipboard;
 use crate::history::{BundleCopyOutcome, HistoryManager, PollResult};
 use crate::macos;
 use crate::models::{
-    format_bytes_u64, AppSettings, ClipItem, ClipKind, HistoryFilter, ParsedShortcut,
+    format_bytes_u64, AiProvider, AppSettings, ClipItem, ClipKind, HistoryFilter, ParsedShortcut,
     StorageStats, ThemeMode, UiTab, DEFAULT_SHORTCUT, MAX_ITEM_BYTES, MAX_MAX_ITEMS,
     MIN_MAX_ITEMS,
 };
@@ -155,6 +156,11 @@ struct PreviewState {
     /// Mutable editor buffer for Text Preview (initialized from `item.text_content`).
     edit_text: String,
     edit_error: Option<String>,
+    /// Optional AI toolbar state (never modifies text automatically).
+    ai_busy: bool,
+    ai_action_label: String,
+    ai_output: Option<String>,
+    ai_error: Option<String>,
 }
 
 impl PreviewState {
@@ -228,6 +234,12 @@ pub struct ClipMindApp {
     menu_events: Arc<Mutex<Vec<MenuEvent>>>,
     /// Background on-device OCR results: `(item_id, extracted_text)`.
     ocr_results: Arc<Mutex<Vec<(i64, String)>>>,
+    /// Background AI results: `(item_id, Result<output_text, error>)`.
+    ai_results: Arc<Mutex<Vec<(i64, Result<String, String>)>>>,
+    ai_test_results: Arc<Mutex<Vec<Result<String, String>>>>,
+    ai_api_key: String,
+    ai_testing: bool,
+    ai_test_status: Option<(bool, String)>,
 }
 
 impl ClipMindApp {
@@ -293,6 +305,11 @@ impl ClipMindApp {
         let cached_stats = history.stats();
         let launch_at_login = macos::is_launch_at_login_enabled();
         let ocr_results: Arc<Mutex<Vec<(i64, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let ai_results: Arc<Mutex<Vec<(i64, Result<String, String>)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let ai_test_results: Arc<Mutex<Vec<Result<String, String>>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let ai_api_key = ai::load_api_key(settings.ai_provider);
 
         // Gently backfill on-device OCR in background for any existing screenshots missing it.
         let pending_ocr = history.images_missing_ocr(100);
@@ -353,7 +370,67 @@ impl ClipMindApp {
             tray_events,
             menu_events,
             ocr_results,
+            ai_results,
+            ai_test_results,
+            ai_api_key,
+            ai_testing: false,
+            ai_test_status: None,
         }
+    }
+
+    fn ai_config(&self) -> AiRequestConfig {
+        AiRequestConfig {
+            provider: self.settings.ai_provider,
+            model: self.settings.ai_model.clone(),
+            base_url: self.settings.ai_base_url.clone(),
+            api_key: self.ai_api_key.clone(),
+        }
+    }
+
+    fn spawn_ai_action(
+        &mut self,
+        ctx: &egui::Context,
+        item_id: i64,
+        action: AiAction,
+        input_text: String,
+    ) {
+        if self.settings.ai_provider == AiProvider::Off {
+            self.tab = UiTab::Settings;
+            self.close_preview();
+            self.set_toast("Enable Ollama or an API key in Settings → AI first");
+            return;
+        }
+        if let Some(pr) = self.preview.as_mut() {
+            pr.ai_busy = true;
+            pr.ai_action_label = action.label().to_string();
+            pr.ai_output = None;
+            pr.ai_error = None;
+        }
+        let cfg = self.ai_config();
+        let queue = Arc::clone(&self.ai_results);
+        let ctx_ai = ctx.clone();
+        std::thread::spawn(move || {
+            let res = ai::run_ai_action(&cfg, action, &input_text);
+            if let Ok(mut q) = queue.lock() {
+                q.push((item_id, res));
+            }
+            ctx_ai.request_repaint();
+        });
+    }
+
+    fn spawn_ai_test(&mut self, ctx: &egui::Context) {
+        self.ai_testing = true;
+        self.ai_test_status = None;
+        let cfg = self.ai_config();
+        let queue = Arc::clone(&self.ai_test_results);
+        let ctx_ai = ctx.clone();
+        std::thread::spawn(move || {
+            let res = ai::test_connection(&cfg);
+            if let Ok(mut q) = queue.lock() {
+                q.push(res);
+            }
+            ctx_ai.request_repaint();
+        });
     }
 
     fn spawn_ocr_for_image(&self, ctx: &egui::Context, id: i64, path: std::path::PathBuf) {
@@ -467,6 +544,10 @@ impl ClipMindApp {
             crop_error: None,
             edit_text,
             edit_error: None,
+            ai_busy: false,
+            ai_action_label: String::new(),
+            ai_output: None,
+            ai_error: None,
         });
     }
 
@@ -630,6 +711,49 @@ impl ClipMindApp {
                 }
             }
             self.reload_items();
+            if self.window_visible {
+                ctx.request_repaint();
+            }
+        }
+
+        // Drain completed background AI responses.
+        let finished_ai: Vec<(i64, Result<String, String>)> = self
+            .ai_results
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default();
+        for (id, res) in finished_ai {
+            if let Some(pr) = self.preview.as_mut() {
+                if pr.item.id == id {
+                    pr.ai_busy = false;
+                    match res {
+                        Ok(out) => {
+                            pr.ai_output = Some(out);
+                            pr.ai_error = None;
+                        }
+                        Err(err) => {
+                            pr.ai_output = None;
+                            pr.ai_error = Some(err);
+                        }
+                    }
+                }
+            }
+            if self.window_visible {
+                ctx.request_repaint();
+            }
+        }
+
+        let finished_tests: Vec<Result<String, String>> = self
+            .ai_test_results
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default();
+        for res in finished_tests {
+            self.ai_testing = false;
+            self.ai_test_status = Some(match res {
+                Ok(msg) => (true, msg),
+                Err(err) => (false, err),
+            });
             if self.window_visible {
                 ctx.request_repaint();
             }
@@ -1218,6 +1342,9 @@ impl ClipMindApp {
         let mut do_save_text: Option<bool> = None; // Some(also_copy)
         let mut do_copy_ocr = false;
         let mut do_rescan_ocr = false;
+        let mut do_ai_action: Option<(AiAction, String)> = None;
+        let mut do_apply_ai: Option<String> = None;
+        let mut do_copy_ai: Option<String> = None;
 
         // Trackpad pinch / Cmd+Scroll zoom inside Preview
         if preview.item.kind == ClipKind::Image {
@@ -1627,6 +1754,199 @@ impl ClipMindApp {
                 ui.add_space(6.0);
 
                 // Preview body
+                // Instant 0-MB transforms (Text) + optional AI toolbar (Text & OCR images)
+                let ai_source_text: Option<String> = match item_snapshot.kind {
+                    ClipKind::Text => Some(preview.edit_text.clone()),
+                    ClipKind::Image => item_snapshot
+                        .ocr_text
+                        .clone()
+                        .filter(|s| !s.trim().is_empty()),
+                };
+
+                if item_snapshot.kind == ClipKind::Text {
+                    let cls = classifier::classify_text(&preview.edit_text);
+                    Frame::new()
+                        .fill(p.bg_card)
+                        .stroke(Stroke::new(1.0, p.border))
+                        .corner_radius(CornerRadius::same(9))
+                        .inner_margin(Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("Tools:").size(11.0).color(p.text_muted));
+                                if cls.tag == Some(AutoTag::Json) {
+                                    if ui.add(small_tool_btn("Format JSON", p)).clicked() {
+                                        match ai::format_json(&preview.edit_text) {
+                                            Ok(out) => {
+                                                preview.edit_text = out;
+                                                preview.edit_error = None;
+                                            }
+                                            Err(err) => preview.edit_error = Some(err),
+                                        }
+                                    }
+                                    if ui.add(small_tool_btn("Minify", p)).clicked() {
+                                        match ai::minify_json(&preview.edit_text) {
+                                            Ok(out) => {
+                                                preview.edit_text = out;
+                                                preview.edit_error = None;
+                                            }
+                                            Err(err) => preview.edit_error = Some(err),
+                                        }
+                                    }
+                                }
+                                if cls.tag == Some(AutoTag::Url) {
+                                    if ui
+                                        .add(small_tool_btn("Clean URL", p))
+                                        .on_hover_text("Strip utm_*, fbclid, gclid, etc. tracking params")
+                                        .clicked()
+                                    {
+                                        preview.edit_text = ai::clean_url(&preview.edit_text);
+                                    }
+                                }
+                                if ui.add(small_tool_btn("Trim", p)).clicked() {
+                                    preview.edit_text = ai::trim_whitespace(&preview.edit_text);
+                                }
+                                if ui.add(small_tool_btn("Title", p)).clicked() {
+                                    preview.edit_text = ai::to_title_case(&preview.edit_text);
+                                }
+                                if ui.add(small_tool_btn("UPPER", p)).clicked() {
+                                    preview.edit_text = preview.edit_text.to_uppercase();
+                                }
+                                if ui.add(small_tool_btn("lower", p)).clicked() {
+                                    preview.edit_text = preview.edit_text.to_lowercase();
+                                }
+                                if ui
+                                    .add(small_tool_btn("Quick Sum", p))
+                                    .on_hover_text("Instant offline 0-MB summary (no model or API needed)")
+                                    .clicked()
+                                {
+                                    preview.ai_output = Some(ai::quick_summary(&preview.edit_text, 3));
+                                    preview.ai_error = None;
+                                    preview.ai_action_label = "Quick Summary (0 MB Offline)".to_string();
+                                }
+                            });
+                        });
+                    ui.add_space(6.0);
+                }
+
+                if let Some(src_text) = ai_source_text {
+                    let provider_badge = match self.settings.ai_provider {
+                        AiProvider::Off => "AI (Off)",
+                        AiProvider::Ollama => "AI • Ollama",
+                        AiProvider::Gemini => "AI • Gemini",
+                        AiProvider::OpenAi => "AI • API",
+                    };
+                    Frame::new()
+                        .fill(p.bg_card)
+                        .stroke(Stroke::new(1.0, p.border))
+                        .corner_radius(CornerRadius::same(9))
+                        .inner_margin(Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(provider_badge)
+                                        .size(11.0)
+                                        .strong()
+                                        .color(if self.settings.ai_provider == AiProvider::Off {
+                                            p.text_muted
+                                        } else {
+                                            p.accent_blue_text
+                                        }),
+                                );
+                                for action in [
+                                    AiAction::Summarize,
+                                    AiAction::Rewrite,
+                                    AiAction::FixGrammar,
+                                    AiAction::ExplainCode,
+                                ] {
+                                    let btn = small_tool_btn(action.label(), p);
+                                    if ui
+                                        .add_enabled(!preview.ai_busy, btn)
+                                        .on_hover_text(if self.settings.ai_provider == AiProvider::Off {
+                                            "Click to configure Ollama or API key in Settings → AI"
+                                        } else {
+                                            "Run AI action on demand (never sends automatically)"
+                                        })
+                                        .clicked()
+                                    {
+                                        do_ai_action = Some((action, src_text.clone()));
+                                    }
+                                }
+                                if preview.ai_busy {
+                                    ui.label(
+                                        RichText::new(format!("Running {}…", preview.ai_action_label))
+                                            .size(11.0)
+                                            .color(p.accent_amber),
+                                    );
+                                }
+                            });
+
+                            if let Some(err) = preview.ai_error.as_deref() {
+                                ui.add_space(4.0);
+                                ui.label(RichText::new(err).size(11.0).color(p.accent_red));
+                            }
+
+                            if let Some(out) = preview.ai_output.clone() {
+                                ui.add_space(6.0);
+                                Frame::new()
+                                    .fill(p.bg_input)
+                                    .stroke(Stroke::new(1.0, p.accent_blue.linear_multiply(0.5)))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(Margin::same(8))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(&preview.ai_action_label)
+                                                    .size(10.5)
+                                                    .strong()
+                                                    .color(p.accent_blue_text),
+                                            );
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    if ui
+                                                        .add(small_tool_btn("Dismiss", p))
+                                                        .clicked()
+                                                    {
+                                                        preview.ai_output = None;
+                                                    }
+                                                    if ui
+                                                        .add(small_tool_btn("Copy Result", p))
+                                                        .clicked()
+                                                    {
+                                                        do_copy_ai = Some(out.clone());
+                                                    }
+                                                    if item_snapshot.kind == ClipKind::Text
+                                                        && ui
+                                                            .add(small_tool_btn("Apply to Editor", p))
+                                                            .clicked()
+                                                    {
+                                                        do_apply_ai = Some(out.clone());
+                                                    }
+                                                },
+                                            );
+                                        });
+                                        ui.add_space(4.0);
+                                        egui::ScrollArea::vertical()
+                                            .id_salt("ai_result_scroll")
+                                            .max_height(130.0)
+                                            .show(ui, |ui| {
+                                                let mut readonly = out.as_str();
+                                                ui.add(
+                                                    egui::TextEdit::multiline(&mut readonly)
+                                                        .frame(Frame::NONE)
+                                                        .desired_width(ui.available_width())
+                                                        .font(FontId::proportional(12.0))
+                                                        .text_color(p.text_primary)
+                                                        .interactive(true),
+                                                );
+                                            });
+                                    });
+                            }
+                        });
+                    ui.add_space(6.0);
+                }
+
+                // Preview body
                 Frame::new()
                     .fill(p.bg_input)
                     .stroke(Stroke::new(1.0, p.border))
@@ -1797,7 +2117,21 @@ impl ClipMindApp {
                     });
             });
 
-        if do_copy_ocr {
+        if let Some((action, input_text)) = do_ai_action {
+            self.spawn_ai_action(ctx, item_snapshot.id, action, input_text);
+        } else if let Some(text) = do_apply_ai {
+            if let Some(pr) = self.preview.as_mut() {
+                pr.edit_text = text;
+                pr.ai_output = None;
+                pr.edit_error = None;
+            }
+            self.set_toast("Applied AI result to editor (click Save to persist)");
+        } else if let Some(text) = do_copy_ai {
+            if self.clipboard.write_text(&text).is_ok() {
+                self.history.sync_change_count();
+                self.set_toast("Copied AI result to clipboard!");
+            }
+        } else if do_copy_ocr {
             if let Some(ocr_txt) = item_snapshot.ocr_text.as_deref() {
                 if self.clipboard.write_text(ocr_txt).is_ok() {
                     self.history.sync_change_count();
@@ -2170,7 +2504,176 @@ impl ClipMindApp {
 
                         ui.add_space(12.0);
 
-                        // 4. Storage & Privacy
+                        // 4. AI Assistant (Optional — Off by default)
+                        let mut test_clicked = false;
+                        settings_card(
+                            ui,
+                            "AI Assistant (Optional)",
+                            "Off by default. Choose local Ollama or your own API key — only runs when you click a button in Preview.",
+                            p,
+                            |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    for provider in [
+                                        AiProvider::Off,
+                                        AiProvider::Ollama,
+                                        AiProvider::Gemini,
+                                        AiProvider::OpenAi,
+                                    ] {
+                                        let active = self.settings.ai_provider == provider;
+                                        let btn = egui::Button::new(
+                                            RichText::new(provider.label())
+                                                .size(11.5)
+                                                .strong()
+                                                .color(if active {
+                                                    p.on_accent
+                                                } else {
+                                                    p.text_primary
+                                                }),
+                                        )
+                                        .fill(if active {
+                                            p.accent_blue
+                                        } else {
+                                            p.bg_button_subtle
+                                        })
+                                        .stroke(Stroke::new(
+                                            1.0,
+                                            if active { p.accent_blue } else { p.border },
+                                        ))
+                                        .corner_radius(CornerRadius::same(7));
+                                        if ui.add(btn).clicked() {
+                                            self.settings.ai_provider = provider;
+                                            self.settings.ai_model.clear();
+                                            self.settings.ai_base_url.clear();
+                                            self.history.save_settings(&self.settings);
+                                            self.ai_api_key = ai::load_api_key(provider);
+                                            self.ai_test_status = None;
+                                        }
+                                    }
+                                });
+
+                                if self.settings.ai_provider != AiProvider::Off {
+                                    ui.add_space(10.0);
+                                    let default_model = self.settings.ai_provider.default_model();
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("Model:")
+                                                .size(12.0)
+                                                .color(p.text_secondary),
+                                        );
+                                        let r = ui.add(
+                                            egui::TextEdit::singleline(&mut self.settings.ai_model)
+                                                .desired_width(220.0)
+                                                .hint_text(default_model),
+                                        );
+                                        if r.changed() {
+                                            self.history.save_settings(&self.settings);
+                                        }
+                                    });
+
+                                    if matches!(
+                                        self.settings.ai_provider,
+                                        AiProvider::Ollama | AiProvider::OpenAi
+                                    ) {
+                                        ui.add_space(6.0);
+                                        let default_url =
+                                            self.settings.ai_provider.default_base_url();
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new("Base URL:")
+                                                    .size(12.0)
+                                                    .color(p.text_secondary),
+                                            );
+                                            let r = ui.add(
+                                                egui::TextEdit::singleline(
+                                                    &mut self.settings.ai_base_url,
+                                                )
+                                                .desired_width(280.0)
+                                                .hint_text(default_url),
+                                            );
+                                            if r.changed() {
+                                                self.history.save_settings(&self.settings);
+                                            }
+                                        });
+                                    }
+
+                                    if matches!(
+                                        self.settings.ai_provider,
+                                        AiProvider::Gemini | AiProvider::OpenAi
+                                    ) {
+                                        ui.add_space(6.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new("API Key:")
+                                                    .size(12.0)
+                                                    .color(p.text_secondary),
+                                            );
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut self.ai_api_key)
+                                                    .password(true)
+                                                    .desired_width(210.0)
+                                                    .hint_text("Stored in Keychain"),
+                                            );
+                                            if ui.add(small_tool_btn("Save Key", p)).clicked() {
+                                                match ai::save_api_key(
+                                                    self.settings.ai_provider,
+                                                    &self.ai_api_key,
+                                                ) {
+                                                    Ok(()) => self.set_toast(
+                                                        "API key saved securely in Keychain",
+                                                    ),
+                                                    Err(e) => self.set_toast(e),
+                                                }
+                                            }
+                                            if ui.add(small_tool_btn("Clear", p)).clicked() {
+                                                self.ai_api_key.clear();
+                                                let _ = ai::clear_api_key(self.settings.ai_provider);
+                                                self.set_toast("API key cleared");
+                                            }
+                                        });
+                                    }
+
+                                    ui.add_space(8.0);
+                                    ui.horizontal(|ui| {
+                                        let label = if self.ai_testing {
+                                            "Testing…"
+                                        } else {
+                                            "Test Connection"
+                                        };
+                                        if ui
+                                            .add_enabled(!self.ai_testing, secondary_button(label, p))
+                                            .clicked()
+                                        {
+                                            test_clicked = true;
+                                        }
+                                        if let Some((ok, msg)) = &self.ai_test_status {
+                                            ui.label(
+                                                RichText::new(msg).size(11.5).color(if *ok {
+                                                    p.accent_green
+                                                } else {
+                                                    p.accent_red
+                                                }),
+                                            );
+                                        }
+                                    });
+                                } else {
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new(
+                                            "Instant offline tools (Format JSON, Clean URL, Trim, Quick Summary) still work in Preview with 0 MB overhead.",
+                                        )
+                                        .size(11.0)
+                                        .color(p.text_muted),
+                                    );
+                                }
+                            },
+                        );
+                        if test_clicked {
+                            self.spawn_ai_test(ctx);
+                        }
+
+                        ui.add_space(12.0);
+
+                        // 5. Storage & Privacy
                         let max_mb = MAX_ITEM_BYTES / (1024 * 1024);
                         settings_card(
                             ui,

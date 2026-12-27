@@ -1,0 +1,595 @@
+//! Optional AI assistant (Ollama local, Gemini API, OpenAI-compatible API)
+//! plus instant 0-MB pure-Rust text transformations.
+//!
+//! Privacy guarantee:
+//! - AI is **Off** by default — zero network calls ever happen unless explicitly configured and clicked.
+//! - API keys are stored in macOS Keychain (never in SQLite) or session memory on non-macOS systems.
+
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+use serde_json::{json, Value};
+
+use crate::models::AiProvider;
+
+const MAX_AI_INPUT_CHARS: usize = 16_000;
+const KEYCHAIN_SERVICE: &str = "com.clipmind.app.ai";
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn curl_bin() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "curl.exe"
+    } else {
+        "/usr/bin/curl"
+    }
+}
+
+/// Performs an HTTP GET returning parsed JSON using the OS built-in `curl`
+/// (zero TLS/CMake crate bloat; uses native OS certificates).
+fn http_get_json(url: &str, timeout_secs: u32) -> Result<Value, String> {
+    let mut cmd = Command::new(curl_bin());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = cmd
+        .args([
+            "-sS",
+            "--max-time",
+            &timeout_secs.to_string(),
+            url,
+        ])
+        .output()
+        .map_err(|e| format!("Failed to launch curl: {e}"))?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("Network request failed: {}", err.trim()));
+    }
+    serde_json::from_slice(&output.stdout).map_err(|e| format!("Invalid JSON response: {e}"))
+}
+
+/// Performs an HTTP POST with JSON body piped over **stdin** (`--data-binary @-`)
+/// so clipboard text and prompts never appear in OS process argument lists.
+fn http_post_json(
+    url: &str,
+    payload: &Value,
+    auth_header: Option<&str>,
+    timeout_secs: u32,
+) -> Result<Value, String> {
+    let body_bytes =
+        serde_json::to_vec(payload).map_err(|e| format!("Failed to encode request JSON: {e}"))?;
+
+    let mut cmd = Command::new(curl_bin());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut args = vec![
+        "-sS".to_string(),
+        "--max-time".to_string(),
+        timeout_secs.to_string(),
+        "-X".to_string(),
+        "POST".to_string(),
+        "-H".to_string(),
+        "Content-Type: application/json".to_string(),
+        "--data-binary".to_string(),
+        "@-".to_string(),
+        url.to_string(),
+    ];
+
+    // Pass Authorization header via temp curl config file or header arg?
+    // Even safer: write curl config line to stdin only when needed; for simplicity,
+    // use a temporary 0600 config file only when an auth header is present, deleted on return!
+    let temp_cfg_path = if let Some(auth) = auth_header {
+        let path = std::env::temp_dir().join(format!(
+            "clipmind-hdr-{}-{}.cfg",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let escaped = auth.replace('\\', "\\\\").replace('"', "\\\"");
+        std::fs::write(&path, format!("header = \"{escaped}\"\n"))
+            .map_err(|e| format!("Failed to prepare auth header: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+        args.push("-K".to_string());
+        args.push(path.to_string_lossy().to_string());
+        Some(path)
+    } else {
+        None
+    };
+
+    let mut child = match cmd
+        .args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            if let Some(p) = temp_cfg_path {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err(format!("Failed to launch curl: {e}"));
+        }
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(&body_bytes);
+    }
+
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("Failed to wait for curl: {e}"));
+    if let Some(p) = temp_cfg_path {
+        let _ = std::fs::remove_file(p);
+    }
+    let output = output?;
+
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("Request failed: {}", err.trim()));
+    }
+    serde_json::from_slice(&output.stdout).map_err(|e| format!("Invalid JSON response: {e}"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AiAction {
+    Summarize,
+    Rewrite,
+    FixGrammar,
+    ExplainCode,
+}
+
+impl AiAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            AiAction::Summarize => "Summarize",
+            AiAction::Rewrite => "Rewrite",
+            AiAction::FixGrammar => "Fix Grammar",
+            AiAction::ExplainCode => "Explain Code",
+        }
+    }
+
+    fn system_prompt(self) -> &'static str {
+        match self {
+            AiAction::Summarize => {
+                "Summarize the following text concisely into clear bullet points. Return only the summary."
+            }
+            AiAction::Rewrite => {
+                "Rewrite the following text to be clearer, tighter, and well-structured while keeping the original meaning. Return only the rewritten text."
+            }
+            AiAction::FixGrammar => {
+                "Fix spelling, grammar, and punctuation in the following text without changing its meaning or tone. Return only the corrected text."
+            }
+            AiAction::ExplainCode => {
+                "Explain what the following code or error snippet does in clear, simple language. Mention key steps and any obvious bugs or risks."
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AiRequestConfig {
+    pub provider: AiProvider,
+    pub model: String,
+    pub base_url: String,
+    pub api_key: String,
+}
+
+impl AiRequestConfig {
+    pub fn effective_model(&self) -> &str {
+        let trimmed = self.model.trim();
+        if trimmed.is_empty() {
+            self.provider.default_model()
+        } else {
+            trimmed
+        }
+    }
+
+    pub fn effective_base_url(&self) -> &str {
+        let trimmed = self.base_url.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            self.provider.default_base_url()
+        } else {
+            trimmed
+        }
+    }
+}
+
+/// Runs an AI action synchronously (call on a background thread so UI never blocks).
+pub fn run_ai_action(
+    cfg: &AiRequestConfig,
+    action: AiAction,
+    input_text: &str,
+) -> Result<String, String> {
+    if cfg.provider == AiProvider::Off {
+        return Err("AI is turned off. Configure Ollama or an API key in Settings → AI.".to_string());
+    }
+    let trimmed = input_text.trim();
+    if trimmed.is_empty() {
+        return Err("No text available to process.".to_string());
+    }
+
+    let clipped: String = trimmed.chars().take(MAX_AI_INPUT_CHARS).collect();
+    let prompt = format!("{}\n\n---\n{}", action.system_prompt(), clipped);
+
+    match cfg.provider {
+        AiProvider::Off => Err("AI is disabled.".to_string()),
+        AiProvider::Ollama => call_ollama(cfg.effective_base_url(), cfg.effective_model(), &prompt),
+        AiProvider::Gemini => call_gemini(cfg.effective_model(), &cfg.api_key, &prompt),
+        AiProvider::OpenAi => call_openai_compatible(
+            cfg.effective_base_url(),
+            cfg.effective_model(),
+            &cfg.api_key,
+            action.system_prompt(),
+            &clipped,
+        ),
+    }
+}
+
+/// Lightweight connectivity check for Settings → AI → Test Connection.
+pub fn test_connection(cfg: &AiRequestConfig) -> Result<String, String> {
+    match cfg.provider {
+        AiProvider::Off => Err("Select a provider first (Ollama, Gemini, or OpenAI).".to_string()),
+        AiProvider::Ollama => {
+            let url = format!("{}/api/tags", cfg.effective_base_url());
+            let body = http_get_json(&url, 8)
+                .map_err(|e| format!("Could not reach Ollama at {url}: {e}"))?;
+            let count = body["models"].as_array().map_or(0, Vec::len);
+            Ok(format!("Connected to Ollama ({count} local model(s) installed)"))
+        }
+        AiProvider::Gemini | AiProvider::OpenAi => {
+            let out = run_ai_action(cfg, AiAction::FixGrammar, "ClipMind connection ok.")?;
+            let preview: String = out.chars().take(60).collect();
+            Ok(format!("Connected! Response: {preview}"))
+        }
+    }
+}
+
+fn call_ollama(base_url: &str, model: &str, prompt: &str) -> Result<String, String> {
+    let url = format!("{base_url}/api/generate");
+    let payload = json!({
+        "model": model,
+        "prompt": prompt,
+        "stream": false,
+        "options": {
+            "temperature": 0.2
+        }
+    });
+    let resp = http_post_json(&url, &payload, None, 90)
+        .map_err(|e| format!("Ollama request failed ({url}, model '{model}'): {e}"))?;
+
+    if let Some(err) = resp["error"].as_str() {
+        return Err(format!("Ollama error: {err}"));
+    }
+    resp["response"]
+        .as_str()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Ollama returned an empty response.".to_string())
+}
+
+fn call_gemini(model: &str, api_key: &str, prompt: &str) -> Result<String, String> {
+    let key = api_key.trim();
+    if key.is_empty() {
+        return Err("Enter your Gemini API key in Settings → AI first.".to_string());
+    }
+    let url = format!(
+        "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    );
+    let header = format!("x-goog-api-key: {key}");
+    let payload = json!({
+        "contents": [{
+            "parts": [{ "text": prompt }]
+        }]
+    });
+    let resp = http_post_json(&url, &payload, Some(&header), 60)
+        .map_err(|e| format!("Gemini request failed: {e}"))?;
+
+    if let Some(msg) = resp["error"]["message"].as_str() {
+        return Err(format!("Gemini error: {msg}"));
+    }
+    resp["candidates"][0]["content"]["parts"][0]["text"]
+        .as_str()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Gemini returned an empty response.".to_string())
+}
+
+fn call_openai_compatible(
+    base_url: &str,
+    model: &str,
+    api_key: &str,
+    system_prompt: &str,
+    user_text: &str,
+) -> Result<String, String> {
+    let url = if base_url.ends_with("/chat/completions") {
+        base_url.to_string()
+    } else {
+        format!("{base_url}/chat/completions")
+    };
+    let payload = json!({
+        "model": model,
+        "temperature": 0.2,
+        "messages": [
+            { "role": "system", "content": system_prompt },
+            { "role": "user", "content": user_text }
+        ]
+    });
+
+    let key = api_key.trim();
+    let header = (!key.is_empty()).then(|| format!("Authorization: Bearer {key}"));
+    let resp = http_post_json(&url, &payload, header.as_deref(), 60)
+        .map_err(|e| format!("API request failed ({url}): {e}"))?;
+
+    if let Some(msg) = resp["error"]["message"].as_str() {
+        return Err(format!("API error: {msg}"));
+    }
+    resp["choices"][0]["message"]["content"]
+        .as_str()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "API returned an empty response.".to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Secure API key storage (macOS Keychain; never written to SQLite!)
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "macos")]
+pub fn load_api_key(provider: AiProvider) -> String {
+    let account = provider.as_str();
+    let out = std::process::Command::new("security")
+        .args(["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", account, "-w"])
+        .output();
+    match out {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        _ => String::new(),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn load_api_key(_provider: AiProvider) -> String {
+    std::env::var("CLIPMIND_AI_KEY").unwrap_or_default()
+}
+
+#[cfg(target_os = "macos")]
+pub fn save_api_key(provider: AiProvider, key: &str) -> Result<(), String> {
+    let account = provider.as_str();
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return clear_api_key(provider);
+    }
+    let status = std::process::Command::new("security")
+        .args([
+            "add-generic-password",
+            "-U",
+            "-s",
+            KEYCHAIN_SERVICE,
+            "-a",
+            account,
+            "-w",
+            trimmed,
+        ])
+        .status()
+        .map_err(|e| format!("Failed to access macOS Keychain: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("macOS Keychain rejected saving the API key.".to_string())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn save_api_key(_provider: AiProvider, _key: &str) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub fn clear_api_key(provider: AiProvider) -> Result<(), String> {
+    let account = provider.as_str();
+    let _ = std::process::Command::new("security")
+        .args(["delete-generic-password", "-s", KEYCHAIN_SERVICE, "-a", account])
+        .output();
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn clear_api_key(_provider: AiProvider) -> Result<(), String> {
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Instant 0-MB pure-Rust text transformations (run in < 1 ms, zero network)
+// ---------------------------------------------------------------------------
+
+pub fn format_json(input: &str) -> Result<String, String> {
+    let val: Value =
+        serde_json::from_str(input.trim()).map_err(|e| format!("Invalid JSON: {e}"))?;
+    serde_json::to_string_pretty(&val).map_err(|e| format!("Failed to format JSON: {e}"))
+}
+
+pub fn minify_json(input: &str) -> Result<String, String> {
+    let val: Value =
+        serde_json::from_str(input.trim()).map_err(|e| format!("Invalid JSON: {e}"))?;
+    serde_json::to_string(&val).map_err(|e| format!("Failed to minify JSON: {e}"))
+}
+
+/// Strips common tracking query params (`utm_*`, `fbclid`, `gclid`, `igshid`, `mc_cid`, `mc_eid`).
+pub fn clean_url(input: &str) -> String {
+    let trimmed = input.trim();
+    let (without_frag, frag) = match trimmed.split_once('#') {
+        Some((before, f)) => (before, Some(f)),
+        None => (trimmed, None),
+    };
+    let Some((base, query)) = without_frag.split_once('?') else {
+        return trimmed.to_string();
+    };
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| {
+            let key = pair.split('=').next().unwrap_or("").to_ascii_lowercase();
+            !(key.is_empty()
+                || key.starts_with("utm_")
+                || matches!(
+                    key.as_str(),
+                    "fbclid" | "gclid" | "dclid" | "igshid" | "mc_cid" | "mc_eid" | "si" | "ref_src"
+                ))
+        })
+        .collect();
+    let mut out = if kept.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}?{}", kept.join("&"))
+    };
+    if let Some(f) = frag {
+        out.push('#');
+        out.push_str(f);
+    }
+    out
+}
+
+/// Normalizes CRLF, trims trailing whitespace per line, and collapses 3+ blank lines.
+pub fn trim_whitespace(input: &str) -> String {
+    let normalized = input.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = Vec::new();
+    let mut blank_run = 0usize;
+    for line in normalized.lines() {
+        let t = line.trim_end();
+        if t.trim().is_empty() {
+            blank_run += 1;
+            if blank_run <= 1 {
+                out.push("");
+            }
+        } else {
+            blank_run = 0;
+            out.push(t);
+        }
+    }
+    out.join("\n").trim().to_string()
+}
+
+pub fn to_title_case(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut capitalize_next = true;
+    for ch in input.chars() {
+        if ch.is_alphanumeric() {
+            if capitalize_next {
+                for up in ch.to_uppercase() {
+                    out.push(up);
+                }
+                capitalize_next = false;
+            } else {
+                for lo in ch.to_lowercase() {
+                    out.push(lo);
+                }
+            }
+        } else {
+            capitalize_next = true;
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Fast, 0-MB pure-Rust extractive summary (keeps top sentences using word-frequency scoring).
+pub fn quick_summary(input: &str, max_sentences: usize) -> String {
+    use std::collections::HashMap;
+
+    let sentences: Vec<&str> = input
+        .split_terminator(['.', '!', '?', '\n'])
+        .map(str::trim)
+        .filter(|s| s.len() >= 15)
+        .collect();
+    if sentences.is_empty() {
+        return input.trim().to_string();
+    }
+    if sentences.len() <= max_sentences {
+        return sentences
+            .iter()
+            .map(|s| format!("• {s}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+
+    let mut freq: HashMap<String, usize> = HashMap::new();
+    for s in &sentences {
+        for word in s.split(|c: char| !c.is_alphanumeric()) {
+            let w = word.to_ascii_lowercase();
+            if w.len() >= 4
+                && !matches!(
+                    w.as_str(),
+                    "that" | "this" | "with" | "from" | "have" | "will" | "your" | "what" | "when" | "there" | "their" | "about" | "which" | "into" | "just"
+                )
+            {
+                *freq.entry(w).or_insert(0) += 1;
+            }
+        }
+    }
+
+    let mut scored: Vec<(usize, usize)> = sentences
+        .iter()
+        .enumerate()
+        .map(|(idx, s)| {
+            let score: usize = s
+                .split(|c: char| !c.is_alphanumeric())
+                .map(|w| freq.get(&w.to_ascii_lowercase()).copied().unwrap_or(0))
+                .sum();
+            (idx, score)
+        })
+        .collect();
+
+    scored.sort_by(|a, b| b.1.cmp(&a.1));
+    scored.truncate(max_sentences);
+    scored.sort_by_key(|(idx, _)| *idx);
+
+    scored
+        .into_iter()
+        .map(|(idx, _)| format!("• {}", sentences[idx]))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_format_and_minify_roundtrip() {
+        let pretty = format_json(r#"{"b":2,"a":1}"#).unwrap();
+        assert!(pretty.contains('\n'));
+        let mini = minify_json(&pretty).unwrap();
+        assert_eq!(mini, r#"{"a":1,"b":2}"#);
+    }
+
+    #[test]
+    fn clean_url_strips_tracking_params() {
+        let cleaned = clean_url("https://example.com/post?id=42&utm_source=twitter&fbclid=xyz#top");
+        assert_eq!(cleaned, "https://example.com/post?id=42#top");
+        let bare = clean_url("https://example.com/?utm_medium=email");
+        assert_eq!(bare, "https://example.com/");
+    }
+
+    #[test]
+    fn whitespace_and_title_case() {
+        assert_eq!(trim_whitespace("  hello   \r\n\r\n\r\nworld  \n"), "hello\n\nworld");
+        assert_eq!(to_title_case("hello rust WORLD"), "Hello Rust World");
+    }
+
+    #[test]
+    fn quick_summary_picks_top_sentences() {
+        let sample = "ClipMind saves clipboard history locally. It never uploads clipboard data anywhere. ClipMind supports screenshots with offline OCR search. Cats enjoy napping in warm sunlight.";
+        let sum = quick_summary(sample, 2);
+        assert_eq!(sum.lines().count(), 2);
+        assert!(sum.contains("ClipMind"));
+    }
+}

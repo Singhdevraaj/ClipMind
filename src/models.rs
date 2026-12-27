@@ -30,6 +30,7 @@ pub struct ClipItem {
     pub id: i64,
     pub kind: ClipKind,
     pub text_content: Option<String>,
+    pub ocr_text: Option<String>,
     pub content_hash: String,
     pub image_width: Option<u32>,
     pub image_height: Option<u32>,
@@ -153,6 +154,10 @@ pub struct AppSettings {
     /// Stored string like "Ctrl+Option+V" or empty string when disabled.
     pub shortcut: Option<String>,
     pub theme: ThemeMode,
+    /// Masks detected API keys / tokens / private keys in the history list.
+    pub mask_secrets: bool,
+    /// When enabled, refuses to save text detected as an API key / token / private key.
+    pub auto_skip_secrets: bool,
 }
 
 impl Default for AppSettings {
@@ -163,6 +168,8 @@ impl Default for AppSettings {
             hide_after_copy: true,
             shortcut: Some(DEFAULT_SHORTCUT.to_string()),
             theme: ThemeMode::System,
+            mask_secrets: true,
+            auto_skip_secrets: false,
         }
     }
 }
@@ -422,6 +429,7 @@ pub struct StorageStats {
     pub pinned_items: usize,
     pub text_items: usize,
     pub image_items: usize,
+    pub ocr_indexed_images: usize,
     pub image_bytes_on_disk: u64,
 }
 

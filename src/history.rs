@@ -4,11 +4,19 @@ use std::path::{Path, PathBuf};
 use chrono::Utc;
 use directories::ProjectDirs;
 
+use crate::classifier;
 use crate::clipboard::{ClipboardContent, ReadOutcome, SystemClipboard};
 use crate::database::Database;
 use crate::image_store::{sha256_bytes, sha256_text, ImageStore};
 use crate::platform::ensure_private_dir;
 use crate::models::{AppSettings, ClipItem, ClipKind, HistoryFilter, StorageStats};
+
+pub enum PollResult {
+    None,
+    SavedText,
+    SavedImage(i64, PathBuf),
+    SkippedSecret,
+}
 
 pub enum BundleCopyOutcome {
     Files(usize),
@@ -79,14 +87,35 @@ impl HistoryManager {
     }
 
     pub fn stats(&self) -> StorageStats {
-        let (text_items, image_items, pinned_items) = self.db.count_stats().unwrap_or((0, 0, 0));
+        let (text_items, image_items, pinned_items, ocr_indexed_images) =
+            self.db.count_stats().unwrap_or((0, 0, 0, 0));
         StorageStats {
             total_items: text_items + image_items,
             pinned_items,
             text_items,
             image_items,
+            ocr_indexed_images,
             image_bytes_on_disk: self.images.total_disk_bytes(),
         }
+    }
+
+    pub fn image_path(&self, hash: &str) -> PathBuf {
+        self.images.image_path(hash)
+    }
+
+    pub fn set_ocr_text(&self, id: i64, text: &str) {
+        let _ = self.db.set_ocr_text(id, text);
+    }
+
+    /// Returns `(id, full_png_path)` for images that have not been OCR-indexed yet.
+    pub fn images_missing_ocr(&self, limit: usize) -> Vec<(i64, PathBuf)> {
+        self.db
+            .images_missing_ocr(limit)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(id, hash)| (id, self.images.image_path(&hash)))
+            .filter(|(_, p)| p.exists())
+            .collect()
     }
 
     pub fn set_pinned(&self, id: i64, pinned: bool) {
@@ -177,7 +206,7 @@ impl HistoryManager {
             .ok_or_else(|| "Saved cropped image could not be reloaded".to_string())
     }
 
-    /// Checks whether the macOS pasteboard changed. Returns `true` if a new item was saved.
+    /// Checks whether the macOS pasteboard changed and returns what happened.
     ///
     /// Retries transient empty reads (common with macOS screenshots & lazy pasteboard writers)
     /// up to `MAX_PASTEBOARD_RETRIES` times before marking a `changeCount` as consumed.
@@ -185,12 +214,13 @@ impl HistoryManager {
         &mut self,
         clipboard: &mut SystemClipboard,
         max_items: usize,
-    ) -> bool {
+        auto_skip_secrets: bool,
+    ) -> PollResult {
         let current = crate::platform::pasteboard_change_count();
         if current == self.last_change_count {
             self.pending_change_count = None;
             self.pending_retries = 0;
-            return false;
+            return PollResult::None;
         }
 
         // Reset retry counter if a newer copy/screenshot arrived while retrying the previous one.
@@ -211,7 +241,7 @@ impl HistoryManager {
                 self.last_change_count = current;
                 self.pending_change_count = None;
                 self.pending_retries = 0;
-                return false;
+                return PollResult::None;
             }
             ReadOutcome::NotReady => {
                 self.pending_retries = self.pending_retries.saturating_add(1);
@@ -220,38 +250,45 @@ impl HistoryManager {
                     self.pending_change_count = None;
                     self.pending_retries = 0;
                 }
-                return false;
+                return PollResult::None;
             }
         };
 
         let now = Utc::now().timestamp();
         let latest = self.db.latest_hash().ok().flatten();
 
-        let saved = match content {
+        let result = match content {
             ClipboardContent::Text(text) => {
+                if auto_skip_secrets && classifier::classify_text(&text).secret.is_some() {
+                    return PollResult::SkippedSecret;
+                }
                 let hash = sha256_text(&text);
                 if latest.as_deref() == Some(hash.as_str()) {
-                    return false;
+                    return PollResult::None;
                 }
-                self.db.insert_text(&text, &hash, now).is_ok()
+                if self.db.insert_text(&text, &hash, now).is_ok() {
+                    PollResult::SavedText
+                } else {
+                    PollResult::None
+                }
             }
             ClipboardContent::ImagePng(png_bytes) => {
                 let hash = sha256_bytes(&png_bytes);
                 if latest.as_deref() == Some(hash.as_str()) {
-                    return false;
+                    return PollResult::None;
                 }
                 match self.images.save_png_bytes(&png_bytes) {
-                    Ok(stored) => self
-                        .db
-                        .insert_image(
-                            &stored.hash,
-                            stored.width,
-                            stored.height,
-                            stored.png_byte_size,
-                            now,
-                        )
-                        .is_ok(),
-                    Err(_) => false,
+                    Ok(stored) => match self.db.insert_image(
+                        &stored.hash,
+                        stored.width,
+                        stored.height,
+                        stored.png_byte_size,
+                        now,
+                    ) {
+                        Ok(id) => PollResult::SavedImage(id, self.images.image_path(&stored.hash)),
+                        Err(_) => PollResult::None,
+                    },
+                    Err(_) => PollResult::None,
                 }
             }
             ClipboardContent::Image {
@@ -261,28 +298,28 @@ impl HistoryManager {
             } => {
                 let hash = ImageStore::hash_rgba(width, height, &rgba);
                 if latest.as_deref() == Some(hash.as_str()) {
-                    return false;
+                    return PollResult::None;
                 }
                 match self.images.save_rgba(width, height, rgba) {
-                    Ok(stored) => self
-                        .db
-                        .insert_image(
-                            &stored.hash,
-                            stored.width,
-                            stored.height,
-                            stored.png_byte_size,
-                            now,
-                        )
-                        .is_ok(),
-                    Err(_) => false,
+                    Ok(stored) => match self.db.insert_image(
+                        &stored.hash,
+                        stored.width,
+                        stored.height,
+                        stored.png_byte_size,
+                        now,
+                    ) {
+                        Ok(id) => PollResult::SavedImage(id, self.images.image_path(&stored.hash)),
+                        Err(_) => PollResult::None,
+                    },
+                    Err(_) => PollResult::None,
                 }
             }
         };
 
-        if saved {
+        if matches!(result, PollResult::SavedText | PollResult::SavedImage(_, _)) {
             self.enforce_limit(max_items);
         }
-        saved
+        result
     }
 
     /// Updates baseline changeCount when resuming from pause so stale copies aren't grabbed unexpectedly.

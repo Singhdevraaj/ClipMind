@@ -1,10 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod classifier;
 mod clipboard;
 mod database;
 mod history;
 mod image_store;
 mod models;
+mod ocr;
 mod platform;
 mod shortcuts;
 mod ui;

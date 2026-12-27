@@ -146,6 +146,61 @@ impl ThemeMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AiProvider {
+    Off,
+    Ollama,
+    Gemini,
+    OpenAi,
+}
+
+impl AiProvider {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AiProvider::Off => "off",
+            AiProvider::Ollama => "ollama",
+            AiProvider::Gemini => "gemini",
+            AiProvider::OpenAi => "openai",
+        }
+    }
+
+    pub fn from_db(value: &str) -> Self {
+        match value {
+            "ollama" => AiProvider::Ollama,
+            "gemini" => AiProvider::Gemini,
+            "openai" => AiProvider::OpenAi,
+            _ => AiProvider::Off,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AiProvider::Off => "Off",
+            AiProvider::Ollama => "Ollama (Local)",
+            AiProvider::Gemini => "Gemini API",
+            AiProvider::OpenAi => "OpenAI / Compatible",
+        }
+    }
+
+    pub fn default_model(self) -> &'static str {
+        match self {
+            AiProvider::Off => "",
+            AiProvider::Ollama => "qwen2.5:1.5b",
+            AiProvider::Gemini => "gemini-2.5-flash",
+            AiProvider::OpenAi => "gpt-4o-mini",
+        }
+    }
+
+    pub fn default_base_url(self) -> &'static str {
+        match self {
+            AiProvider::Off => "",
+            AiProvider::Ollama => "http://localhost:11434",
+            AiProvider::Gemini => "https://generativelanguage.googleapis.com",
+            AiProvider::OpenAi => "https://api.openai.com/v1",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AppSettings {
     pub monitoring_paused: bool,
@@ -158,6 +213,10 @@ pub struct AppSettings {
     pub mask_secrets: bool,
     /// When enabled, refuses to save text detected as an API key / token / private key.
     pub auto_skip_secrets: bool,
+    /// Optional AI provider (Off by default — zero network calls unless user opts in).
+    pub ai_provider: AiProvider,
+    pub ai_model: String,
+    pub ai_base_url: String,
 }
 
 impl Default for AppSettings {
@@ -170,6 +229,9 @@ impl Default for AppSettings {
             theme: ThemeMode::System,
             mask_secrets: true,
             auto_skip_secrets: false,
+            ai_provider: AiProvider::Off,
+            ai_model: String::new(),
+            ai_base_url: String::new(),
         }
     }
 }

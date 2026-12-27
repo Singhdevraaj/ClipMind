@@ -1,9 +1,11 @@
+mod classifier;
 mod clipboard;
 mod database;
 mod history;
 mod image_store;
 mod macos;
 mod models;
+mod ocr;
 mod shortcuts;
 mod ui;
 

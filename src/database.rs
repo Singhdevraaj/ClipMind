@@ -34,7 +34,8 @@ impl Database {
                 image_height  INTEGER,
                 byte_size     INTEGER NOT NULL,
                 created_at    INTEGER NOT NULL,
-                pinned        INTEGER NOT NULL DEFAULT 0
+                pinned        INTEGER NOT NULL DEFAULT 0,
+                ocr_text      TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_items_hash ON items(content_hash);
 
@@ -45,16 +46,20 @@ impl Database {
             ",
         )?;
 
-        // Migrate existing databases created before `pinned` was added.
-        let has_pinned: bool = self
+        // Migrate existing databases created before `pinned` and `ocr_text` were added.
+        let cols: HashSet<String> = self
             .conn
             .prepare("PRAGMA table_info(items)")?
             .query_map([], |row| row.get::<_, String>(1))?
             .filter_map(Result::ok)
-            .any(|col| col == "pinned");
-        if !has_pinned {
+            .collect();
+        if !cols.contains("pinned") {
             self.conn
                 .execute("ALTER TABLE items ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0", [])?;
+        }
+        if !cols.contains("ocr_text") {
+            self.conn
+                .execute("ALTER TABLE items ADD COLUMN ocr_text TEXT", [])?;
         }
         self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_items_pinned_id ON items(pinned DESC, id DESC)",
@@ -103,28 +108,51 @@ impl Database {
 
     pub fn get_item_by_id(&self, id: i64) -> rusqlite::Result<Option<ClipItem>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT id, kind, text_content, content_hash, image_width, image_height, byte_size, created_at, pinned
+            "SELECT id, kind, text_content, content_hash, image_width, image_height, byte_size, created_at, pinned, ocr_text
              FROM items WHERE id = ?1",
         )?;
-        stmt.query_row(params![id], |row| {
-            let kind_str: String = row.get(1)?;
-            let w: Option<i64> = row.get(4)?;
-            let h: Option<i64> = row.get(5)?;
-            let byte_size: i64 = row.get(6)?;
-            let pinned: i64 = row.get(8)?;
-            Ok(ClipItem {
-                id: row.get(0)?,
-                kind: ClipKind::from_db(&kind_str),
-                text_content: row.get(2)?,
-                content_hash: row.get(3)?,
-                image_width: w.map(|v| v as u32),
-                image_height: h.map(|v| v as u32),
-                byte_size: byte_size.max(0) as usize,
-                created_at: row.get(7)?,
-                pinned: pinned != 0,
-            })
+        stmt.query_row(params![id], Self::map_item_row).optional()
+    }
+
+    fn map_item_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ClipItem> {
+        let kind_str: String = row.get(1)?;
+        let w: Option<i64> = row.get(4)?;
+        let h: Option<i64> = row.get(5)?;
+        let byte_size: i64 = row.get(6)?;
+        let pinned: i64 = row.get(8)?;
+        let ocr_text: Option<String> = row.get(9)?;
+        Ok(ClipItem {
+            id: row.get(0)?,
+            kind: ClipKind::from_db(&kind_str),
+            text_content: row.get(2)?,
+            ocr_text,
+            content_hash: row.get(3)?,
+            image_width: w.map(|v| v as u32),
+            image_height: h.map(|v| v as u32),
+            byte_size: byte_size.max(0) as usize,
+            created_at: row.get(7)?,
+            pinned: pinned != 0,
         })
-        .optional()
+    }
+
+    pub fn set_ocr_text(&self, id: i64, ocr_text: &str) -> rusqlite::Result<()> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("UPDATE items SET ocr_text = ?1 WHERE id = ?2 AND kind = 'image'")?;
+        stmt.execute(params![ocr_text, id])?;
+        Ok(())
+    }
+
+    /// Returns `(id, content_hash)` for images that have not been OCR-indexed yet (`ocr_text IS NULL`).
+    pub fn images_missing_ocr(&self, limit: usize) -> rusqlite::Result<Vec<(i64, String)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, content_hash FROM items
+             WHERE kind = 'image' AND ocr_text IS NULL
+             ORDER BY pinned DESC, id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect()
     }
 
     pub fn update_text(&self, id: i64, text: &str, hash: &str) -> rusqlite::Result<()> {
@@ -144,69 +172,62 @@ impl Database {
     }
 
     /// Lists items with pinned items first, then newest first, filtered by tab and optional search query.
+    /// Search matches BOTH plain text items AND OCR text extracted from screenshots/images!
     pub fn list_items(&self, filter: HistoryFilter, search: &str) -> rusqlite::Result<Vec<ClipItem>> {
         let query = search.trim();
         let mut items = Vec::new();
 
         let sql = match (filter, query.is_empty()) {
             (HistoryFilter::All, true) => {
-                "SELECT id, kind, text_content, content_hash, image_width, image_height, byte_size, created_at, pinned
+                "SELECT id, kind, text_content, content_hash, image_width, image_height, byte_size, created_at, pinned, ocr_text
                  FROM items ORDER BY pinned DESC, id DESC"
             }
             (HistoryFilter::Pinned, true) => {
-                "SELECT id, kind, text_content, content_hash, image_width, image_height, byte_size, created_at, pinned
+                "SELECT id, kind, text_content, content_hash, image_width, image_height, byte_size, created_at, pinned, ocr_text
                  FROM items WHERE pinned = 1 ORDER BY id DESC"
             }
             (HistoryFilter::Text, true) => {
-                "SELECT id, kind, text_content, content_hash, image_width, image_height, byte_size, created_at, pinned
+                "SELECT id, kind, text_content, content_hash, image_width, image_height, byte_size, created_at, pinned, ocr_text
                  FROM items WHERE kind = 'text' ORDER BY pinned DESC, id DESC"
             }
             (HistoryFilter::Images, true) => {
-                "SELECT id, kind, text_content, content_hash, image_width, image_height, byte_size, created_at, pinned
+                "SELECT id, kind, text_content, content_hash, image_width, image_height, byte_size, created_at, pinned, ocr_text
                  FROM items WHERE kind = 'image' ORDER BY pinned DESC, id DESC"
             }
-            (HistoryFilter::All, false) | (HistoryFilter::Text, false) => {
-                "SELECT id, kind, text_content, content_hash, image_width, image_height, byte_size, created_at, pinned
+            (HistoryFilter::All, false) => {
+                "SELECT id, kind, text_content, content_hash, image_width, image_height, byte_size, created_at, pinned, ocr_text
+                 FROM items
+                 WHERE (kind = 'text' AND text_content LIKE ?1)
+                    OR (kind = 'image' AND ocr_text LIKE ?1)
+                 ORDER BY pinned DESC, id DESC"
+            }
+            (HistoryFilter::Text, false) => {
+                "SELECT id, kind, text_content, content_hash, image_width, image_height, byte_size, created_at, pinned, ocr_text
                  FROM items WHERE kind = 'text' AND text_content LIKE ?1 ORDER BY pinned DESC, id DESC"
             }
             (HistoryFilter::Pinned, false) => {
-                "SELECT id, kind, text_content, content_hash, image_width, image_height, byte_size, created_at, pinned
-                 FROM items WHERE pinned = 1 AND kind = 'text' AND text_content LIKE ?1 ORDER BY id DESC"
+                "SELECT id, kind, text_content, content_hash, image_width, image_height, byte_size, created_at, pinned, ocr_text
+                 FROM items
+                 WHERE pinned = 1
+                   AND ((kind = 'text' AND text_content LIKE ?1)
+                     OR (kind = 'image' AND ocr_text LIKE ?1))
+                 ORDER BY id DESC"
             }
             (HistoryFilter::Images, false) => {
-                // Searching only applies to text items; return empty when Images filter has text query.
-                return Ok(items);
+                "SELECT id, kind, text_content, content_hash, image_width, image_height, byte_size, created_at, pinned, ocr_text
+                 FROM items WHERE kind = 'image' AND ocr_text LIKE ?1 ORDER BY pinned DESC, id DESC"
             }
         };
 
         let mut stmt = self.conn.prepare_cached(sql)?;
-        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<ClipItem> {
-            let kind_str: String = row.get(1)?;
-            let w: Option<i64> = row.get(4)?;
-            let h: Option<i64> = row.get(5)?;
-            let byte_size: i64 = row.get(6)?;
-            let pinned: i64 = row.get(8)?;
-            Ok(ClipItem {
-                id: row.get(0)?,
-                kind: ClipKind::from_db(&kind_str),
-                text_content: row.get(2)?,
-                content_hash: row.get(3)?,
-                image_width: w.map(|v| v as u32),
-                image_height: h.map(|v| v as u32),
-                byte_size: byte_size.max(0) as usize,
-                created_at: row.get(7)?,
-                pinned: pinned != 0,
-            })
-        };
-
         if query.is_empty() {
-            let rows = stmt.query_map([], map_row)?;
+            let rows = stmt.query_map([], Self::map_item_row)?;
             for row in rows {
                 items.push(row?);
             }
         } else {
             let pattern = format!("%{query}%");
-            let rows = stmt.query_map(params![pattern], map_row)?;
+            let rows = stmt.query_map(params![pattern], Self::map_item_row)?;
             for row in rows {
                 items.push(row?);
             }
@@ -215,23 +236,26 @@ impl Database {
         Ok(items)
     }
 
-    /// Returns `(text_count, image_count, pinned_count)` in a single fast SQLite scan.
-    pub fn count_stats(&self) -> rusqlite::Result<(usize, usize, usize)> {
+    /// Returns `(text_count, image_count, pinned_count, ocr_indexed_images)` in a single fast scan.
+    pub fn count_stats(&self) -> rusqlite::Result<(usize, usize, usize, usize)> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT
                 COALESCE(SUM(CASE WHEN kind = 'text' THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN kind = 'image' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN pinned = 1 THEN 1 ELSE 0 END), 0)
+                COALESCE(SUM(CASE WHEN pinned = 1 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN kind = 'image' AND ocr_text IS NOT NULL AND ocr_text != '' THEN 1 ELSE 0 END), 0)
              FROM items",
         )?;
         stmt.query_row([], |r| {
             let text: i64 = r.get(0)?;
             let img: i64 = r.get(1)?;
             let pinned: i64 = r.get(2)?;
+            let ocr: i64 = r.get(3)?;
             Ok((
                 text.max(0) as usize,
                 img.max(0) as usize,
                 pinned.max(0) as usize,
+                ocr.max(0) as usize,
             ))
         })
     }
@@ -357,6 +381,12 @@ impl Database {
         if let Ok(Some(v)) = self.get_setting("theme_mode") {
             settings.theme = ThemeMode::from_db(&v);
         }
+        if let Ok(Some(v)) = self.get_setting("mask_secrets") {
+            settings.mask_secrets = v != "false";
+        }
+        if let Ok(Some(v)) = self.get_setting("auto_skip_secrets") {
+            settings.auto_skip_secrets = v == "true";
+        }
         settings
     }
 
@@ -381,6 +411,22 @@ impl Database {
         let shortcut_val = settings.shortcut.as_deref().unwrap_or("");
         let _ = self.set_setting("shortcut", shortcut_val);
         let _ = self.set_setting("theme_mode", settings.theme.as_str());
+        let _ = self.set_setting(
+            "mask_secrets",
+            if settings.mask_secrets {
+                "true"
+            } else {
+                "false"
+            },
+        );
+        let _ = self.set_setting(
+            "auto_skip_secrets",
+            if settings.auto_skip_secrets {
+                "true"
+            } else {
+                "false"
+            },
+        );
     }
 }
 
@@ -477,6 +523,34 @@ mod tests {
         let kept_hashes = db.clear_unpinned().unwrap();
         assert!(kept_hashes.contains("pinned_img_hash"));
         assert_eq!(db.list_items(HistoryFilter::All, "").unwrap().len(), 2);
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn ocr_text_search_inside_images() {
+        let (db, path) = temp_db("ocr_search");
+        let img_id = db.insert_image("shot_hash_1", 1280, 720, 4096, 10).unwrap();
+        let _img2_id = db.insert_image("shot_hash_2", 800, 600, 2048, 11).unwrap();
+        db.insert_text("unrelated note", "h_txt", 12).unwrap();
+
+        // Missing OCR queue returns both images initially.
+        assert_eq!(db.images_missing_ocr(10).unwrap().len(), 2);
+
+        db.set_ocr_text(img_id, "Error E0432 unresolved import GlobalFree")
+            .unwrap();
+
+        // Search inside Images filter finds the matching screenshot!
+        let found_in_images = db.list_items(HistoryFilter::Images, "GlobalFree").unwrap();
+        assert_eq!(found_in_images.len(), 1);
+        assert_eq!(found_in_images[0].id, img_id);
+
+        // Search inside All filter also finds the screenshot.
+        let found_in_all = db.list_items(HistoryFilter::All, "E0432").unwrap();
+        assert_eq!(found_in_all.len(), 1);
+
+        // Only 1 image still missing OCR.
+        assert_eq!(db.images_missing_ocr(10).unwrap().len(), 1);
 
         let _ = std::fs::remove_file(path);
     }

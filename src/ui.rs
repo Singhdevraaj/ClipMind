@@ -10,14 +10,16 @@ use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
+use crate::classifier::{self, AutoTag};
 use crate::clipboard::SystemClipboard;
-use crate::history::{BundleCopyOutcome, HistoryManager};
+use crate::history::{BundleCopyOutcome, HistoryManager, PollResult};
 use crate::macos;
 use crate::models::{
     format_bytes_u64, AppSettings, ClipItem, ClipKind, HistoryFilter, ParsedShortcut,
     StorageStats, ThemeMode, UiTab, DEFAULT_SHORTCUT, MAX_ITEM_BYTES, MAX_MAX_ITEMS,
     MIN_MAX_ITEMS,
 };
+use crate::ocr;
 use crate::shortcuts::{egui_event_to_shortcut, ShortcutController};
 
 /// High-contrast semantic palette supporting both Dark and Light macOS appearances.
@@ -224,6 +226,8 @@ pub struct ClipMindApp {
     hotkey_events: Arc<Mutex<Vec<GlobalHotKeyEvent>>>,
     tray_events: Arc<Mutex<Vec<TrayIconEvent>>>,
     menu_events: Arc<Mutex<Vec<MenuEvent>>>,
+    /// Background on-device OCR results: `(item_id, extracted_text)`.
+    ocr_results: Arc<Mutex<Vec<(i64, String)>>>,
 }
 
 impl ClipMindApp {
@@ -288,6 +292,23 @@ impl ClipMindApp {
         let items = history.list(HistoryFilter::All, "");
         let cached_stats = history.stats();
         let launch_at_login = macos::is_launch_at_login_enabled();
+        let ocr_results: Arc<Mutex<Vec<(i64, String)>>> = Arc::new(Mutex::new(Vec::new()));
+
+        // Gently backfill on-device OCR in background for any existing screenshots missing it.
+        let pending_ocr = history.images_missing_ocr(100);
+        if !pending_ocr.is_empty() {
+            let queue = Arc::clone(&ocr_results);
+            let ctx_ocr = cc.egui_ctx.clone();
+            std::thread::spawn(move || {
+                for (id, path) in pending_ocr {
+                    let text = ocr::extract_text_from_image(&path).unwrap_or_default();
+                    if let Ok(mut q) = queue.lock() {
+                        q.push((id, text));
+                    }
+                    ctx_ocr.request_repaint();
+                }
+            });
+        }
 
         if start_hidden {
             macos::configure_fullscreen_overlay();
@@ -331,7 +352,20 @@ impl ClipMindApp {
             hotkey_events,
             tray_events,
             menu_events,
+            ocr_results,
         }
+    }
+
+    fn spawn_ocr_for_image(&self, ctx: &egui::Context, id: i64, path: std::path::PathBuf) {
+        let queue = Arc::clone(&self.ocr_results);
+        let ctx_ocr = ctx.clone();
+        std::thread::spawn(move || {
+            let text = ocr::extract_text_from_image(&path).unwrap_or_default();
+            if let Ok(mut q) = queue.lock() {
+                q.push((id, text));
+            }
+            ctx_ocr.request_repaint();
+        });
     }
 
     fn reload_items(&mut self) {
@@ -580,6 +614,27 @@ impl ClipMindApp {
             }
         }
 
+        // Drain completed background OCR results and persist into SQLite.
+        let finished_ocr: Vec<(i64, String)> = self
+            .ocr_results
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default();
+        if !finished_ocr.is_empty() {
+            for (id, text) in finished_ocr {
+                self.history.set_ocr_text(id, &text);
+                if let Some(pr) = self.preview.as_mut() {
+                    if pr.item.id == id {
+                        pr.item.ocr_text = if text.is_empty() { None } else { Some(text) };
+                    }
+                }
+            }
+            self.reload_items();
+            if self.window_visible {
+                ctx.request_repaint();
+            }
+        }
+
         let poll_interval = if self.window_visible {
             Duration::from_millis(150)
         } else {
@@ -587,14 +642,31 @@ impl ClipMindApp {
         };
         if !self.settings.monitoring_paused && self.last_poll.elapsed() >= poll_interval {
             self.last_poll = Instant::now();
-            if self
-                .history
-                .poll_clipboard(&mut self.clipboard, self.settings.max_items)
-            {
-                self.reload_items();
-                if self.window_visible {
-                    ctx.request_repaint();
+            match self.history.poll_clipboard(
+                &mut self.clipboard,
+                self.settings.max_items,
+                self.settings.auto_skip_secrets,
+            ) {
+                PollResult::SavedText => {
+                    self.reload_items();
+                    if self.window_visible {
+                        ctx.request_repaint();
+                    }
                 }
+                PollResult::SavedImage(id, path) => {
+                    self.spawn_ocr_for_image(ctx, id, path);
+                    self.reload_items();
+                    if self.window_visible {
+                        ctx.request_repaint();
+                    }
+                }
+                PollResult::SkippedSecret => {
+                    self.set_toast("Skipped secret / API key (Privacy Guard)");
+                    if self.window_visible {
+                        ctx.request_repaint();
+                    }
+                }
+                PollResult::None => {}
             }
         }
 
@@ -780,7 +852,8 @@ impl ClipMindApp {
                                     .desired_width(search_w)
                                     .text_color(p.text_primary)
                                     .hint_text(
-                                        RichText::new("Filter text history…").color(p.text_muted),
+                                        RichText::new("Search text & text inside screenshots…")
+                                            .color(p.text_muted),
                                     ),
                             );
                             if self.focus_search_next_frame {
@@ -1060,9 +1133,17 @@ impl ClipMindApp {
                                 .position(|&id| id == item.id)
                                 .map(|pos| pos + 1);
 
-                            if let Some(card_action) =
-                                draw_clip_card(ui, idx, item, thumb_tex, order_num, card_outer_w, p)
-                            {
+                            if let Some(card_action) = draw_clip_card(
+                                ui,
+                                idx,
+                                item,
+                                thumb_tex,
+                                order_num,
+                                card_outer_w,
+                                self.settings.mask_secrets,
+                                !self.search.trim().is_empty(),
+                                p,
+                            ) {
                                 action = Some(card_action);
                             }
                             ui.add_space(8.0);
@@ -1135,6 +1216,8 @@ impl ClipMindApp {
         let mut do_delete = false;
         let mut do_save_crop: Option<bool> = None; // Some(also_copy)
         let mut do_save_text: Option<bool> = None; // Some(also_copy)
+        let mut do_copy_ocr = false;
+        let mut do_rescan_ocr = false;
 
         // Trackpad pinch / Cmd+Scroll zoom inside Preview
         if preview.item.kind == ClipKind::Image {
@@ -1466,6 +1549,37 @@ impl ClipMindApp {
                                         do_save_crop = Some(true);
                                     }
                                 }
+
+                                if !preview.crop_mode {
+                                    let has_ocr = item_snapshot
+                                        .ocr_text
+                                        .as_deref()
+                                        .is_some_and(|s| !s.trim().is_empty());
+                                    if has_ocr {
+                                        let ocr_btn = egui::Button::new(
+                                            RichText::new("Copy Text (OCR)")
+                                                .size(11.0)
+                                                .strong()
+                                                .color(p.on_accent),
+                                        )
+                                        .fill(p.accent_green)
+                                        .corner_radius(CornerRadius::same(6));
+                                        if ui
+                                            .add(ocr_btn)
+                                            .on_hover_text("Copy text extracted from this image")
+                                            .clicked()
+                                        {
+                                            do_copy_ocr = true;
+                                        }
+                                    }
+                                    if ui
+                                        .add(small_tool_btn("Scan OCR", p))
+                                        .on_hover_text("Re-run on-device OCR on this image")
+                                        .clicked()
+                                    {
+                                        do_rescan_ocr = true;
+                                    }
+                                }
                             });
                         });
                 }
@@ -1683,7 +1797,18 @@ impl ClipMindApp {
                     });
             });
 
-        if let Some(also_copy) = do_save_text {
+        if do_copy_ocr {
+            if let Some(ocr_txt) = item_snapshot.ocr_text.as_deref() {
+                if self.clipboard.write_text(ocr_txt).is_ok() {
+                    self.history.sync_change_count();
+                    self.set_toast("Copied OCR text from image!");
+                }
+            }
+        } else if do_rescan_ocr {
+            let path = self.history.image_path(&item_snapshot.content_hash);
+            self.spawn_ocr_for_image(ctx, item_snapshot.id, path);
+            self.set_toast("Running on-device OCR…");
+        } else if let Some(also_copy) = do_save_text {
             let new_text = self
                 .preview
                 .as_ref()
@@ -1725,6 +1850,8 @@ impl ClipMindApp {
                 self.settings.max_items,
             ) {
                 Ok(new_item) => {
+                    let img_path = self.history.image_path(&new_item.content_hash);
+                    self.spawn_ocr_for_image(ctx, new_item.id, img_path);
                     self.reload_items();
                     if also_copy {
                         let _ = self.history.restore_item(&new_item, &mut self.clipboard);
@@ -2048,26 +2175,57 @@ impl ClipMindApp {
                         settings_card(
                             ui,
                             "Storage & Privacy",
-                            "All clipboard data stays 100% local on this Mac.",
+                            "All clipboard data, OCR & smart tags stay 100% local on this Mac.",
                             p,
                             |ui| {
                                 ui.label(
                                     RichText::new(format!(
-                                        "Saved: {} ({} pinned, {} text, {} images)  •  Disk: {}",
+                                        "Saved: {} ({} pinned, {} text, {} images — {} OCR indexed)  •  Disk: {}",
                                         self.cached_stats.total_items,
                                         self.cached_stats.pinned_items,
                                         self.cached_stats.text_items,
                                         self.cached_stats.image_items,
+                                        self.cached_stats.ocr_indexed_images,
                                         format_bytes_u64(self.cached_stats.image_bytes_on_disk)
                                     ))
                                     .size(12.0)
                                     .color(p.text_secondary),
                                 );
+                                ui.add_space(8.0);
+                                let mut mask_secrets = self.settings.mask_secrets;
+                                if ui
+                                    .checkbox(
+                                        &mut mask_secrets,
+                                        RichText::new(
+                                            "Mask detected API keys, tokens & secrets in history list",
+                                        )
+                                        .color(p.text_primary),
+                                    )
+                                    .changed()
+                                {
+                                    self.settings.mask_secrets = mask_secrets;
+                                    self.history.save_settings(&self.settings);
+                                }
+                                let mut auto_skip = self.settings.auto_skip_secrets;
+                                if ui
+                                    .checkbox(
+                                        &mut auto_skip,
+                                        RichText::new(
+                                            "Privacy Guard: Auto-skip saving detected API keys & private keys",
+                                        )
+                                        .color(p.text_primary),
+                                    )
+                                    .changed()
+                                {
+                                    self.settings.auto_skip_secrets = auto_skip;
+                                    self.history.save_settings(&self.settings);
+                                }
                                 ui.add_space(6.0);
                                 ui.label(
                                     RichText::new(format!(
                                         "• Max file / item size: {max_mb} MB (text & compressed PNG)\n\
-                                         • Pinned items stay at the top and survive pruning / Clear All\n\
+                                         • On-device Vision OCR indexes screenshots offline (searchable!)\n\
+                                         • Auto-tags: URL, Email, JSON, Color swatch, Code, Secret warning\n\
                                          • Zero network access or cloud sync; never logs clipboard text\n\
                                          • Storage folder restricted to your user account (0700)"
                                     ))
@@ -2212,12 +2370,27 @@ fn draw_clip_card(
     thumb: Option<&TextureHandle>,
     order_num: Option<usize>,
     card_outer_w: f32,
+    mask_secrets: bool,
+    is_searching: bool,
     p: &Palette,
 ) -> Option<CardAction> {
     let mut action: Option<CardAction> = None;
     let mut body_hovered = false;
 
-    let accent = if order_num.is_some() {
+    let classification = if item.kind == ClipKind::Text {
+        Some(classifier::classify_text(
+            item.text_content.as_deref().unwrap_or(""),
+        ))
+    } else {
+        None
+    };
+    let is_secret = classification
+        .as_ref()
+        .is_some_and(|c| c.secret.is_some());
+
+    let accent = if is_secret {
+        p.accent_red
+    } else if order_num.is_some() {
         p.accent_blue
     } else if item.pinned {
         p.accent_amber
@@ -2433,10 +2606,129 @@ fn draw_clip_card(
             .scope(|ui| {
                 ui.set_width(inner_w);
                 ui.set_max_width(inner_w);
+
+                // Secondary row: smart auto-tags, live color swatch, OCR badge & secret warning.
+                if let Some(cls) = classification.as_ref() {
+                    if cls.secret.is_some() || cls.tag.is_some() {
+                        ui.horizontal(|ui| {
+                            if let Some(sec) = cls.secret {
+                                Frame::new()
+                                    .fill(p.accent_red.linear_multiply(if p.is_dark { 0.22 } else { 0.14 }))
+                                    .stroke(Stroke::new(1.0, p.accent_red.linear_multiply(0.45)))
+                                    .corner_radius(CornerRadius::same(5))
+                                    .inner_margin(Margin::symmetric(6, 1))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(format!("⚠ {}", sec.label()))
+                                                .size(9.5)
+                                                .strong()
+                                                .color(p.accent_red),
+                                        );
+                                    });
+                            }
+                            if let Some(tag) = cls.tag {
+                                let tag_color = match tag {
+                                    AutoTag::Url => p.accent_blue,
+                                    AutoTag::Email => p.accent_green,
+                                    AutoTag::Json => p.accent_amber,
+                                    AutoTag::Code => p.accent_blue_text,
+                                    AutoTag::Color => p.accent_green,
+                                };
+                                Frame::new()
+                                    .fill(tag_color.linear_multiply(if p.is_dark { 0.18 } else { 0.12 }))
+                                    .corner_radius(CornerRadius::same(5))
+                                    .inner_margin(Margin::symmetric(6, 1))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            if let Some([r, g, b]) = cls.color_rgb {
+                                                let (sw, _) = ui.allocate_exact_size(
+                                                    Vec2::new(10.0, 10.0),
+                                                    Sense::hover(),
+                                                );
+                                                ui.painter().rect_filled(
+                                                    sw,
+                                                    CornerRadius::same(2),
+                                                    Color32::from_rgb(r, g, b),
+                                                );
+                                                ui.painter().rect_stroke(
+                                                    sw,
+                                                    CornerRadius::same(2),
+                                                    Stroke::new(1.0, p.border),
+                                                    StrokeKind::Inside,
+                                                );
+                                            }
+                                            ui.label(
+                                                RichText::new(tag.label())
+                                                    .size(9.5)
+                                                    .strong()
+                                                    .color(tag_color),
+                                            );
+                                        });
+                                    });
+                            }
+                        });
+                        ui.add_space(4.0);
+                    }
+                } else if item
+                    .ocr_text
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
+                    ui.horizontal(|ui| {
+                        Frame::new()
+                            .fill(p.accent_green.linear_multiply(if p.is_dark { 0.18 } else { 0.12 }))
+                            .corner_radius(CornerRadius::same(5))
+                            .inner_margin(Margin::symmetric(6, 1))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new("OCR")
+                                        .size(9.5)
+                                        .strong()
+                                        .color(p.accent_green),
+                                );
+                            });
+                        if let Some(ocr_txt) = item.ocr_text.as_deref() {
+                            let one_line: String = ocr_txt
+                                .lines()
+                                .map(str::trim)
+                                .find(|l| !l.is_empty())
+                                .unwrap_or("")
+                                .chars()
+                                .take(if is_searching { 72 } else { 48 })
+                                .collect();
+                            if !one_line.is_empty() {
+                                ui.label(
+                                    RichText::new(format!("\"{one_line}\""))
+                                        .size(11.0)
+                                        .italics()
+                                        .color(p.text_muted),
+                                );
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
+
                 match item.kind {
                     ClipKind::Text => {
-                        let body = item.preview_body().unwrap_or_else(|| item.preview_title());
-                        ui.label(RichText::new(body).size(13.0).color(p.text_primary));
+                        let raw_text = item.text_content.as_deref().unwrap_or("");
+                        let display = if is_secret && mask_secrets {
+                            format!(
+                                "{}  (masked — open Preview to inspect)",
+                                classifier::mask_secret(raw_text)
+                            )
+                        } else {
+                            item.preview_body().unwrap_or_else(|| item.preview_title())
+                        };
+                        ui.label(
+                            RichText::new(display)
+                                .size(13.0)
+                                .color(if is_secret && mask_secrets {
+                                    p.accent_red
+                                } else {
+                                    p.text_primary
+                                }),
+                        );
                     }
                     ClipKind::Image => {
                         ui.label(

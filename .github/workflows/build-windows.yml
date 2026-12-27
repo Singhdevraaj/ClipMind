@@ -1,0 +1,40 @@
+name: Build Windows App
+
+on:
+  push:
+    branches: [ main, windows ]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        run: cargo test
+
+      - name: Build release ClipMind.exe
+        run: cargo build --release
+
+      - name: Package ClipMind-1.0.0-windows-x64.zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/ClipMind | Out-Null
+          Copy-Item target/release/clipmind.exe dist/ClipMind/ClipMind.exe
+          Copy-Item README.md dist/ClipMind/README.md
+          Compress-Archive -Path dist/ClipMind -DestinationPath dist/ClipMind-1.0.0-windows-x64.zip -Force
+
+      - name: Upload Windows Installer Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ClipMind-Windows-x64
+          path: dist/ClipMind-1.0.0-windows-x64.zip

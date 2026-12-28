@@ -10,10 +10,11 @@ use crate::database::Database;
 use crate::image_store::{sha256_bytes, sha256_text, ImageStore};
 use crate::macos::ensure_private_dir;
 use crate::models::{AppSettings, ClipItem, ClipKind, HistoryFilter, StorageStats};
+use crate::screenshot_source::{self, SourceContext};
 
 pub enum PollResult {
     None,
-    SavedText,
+    SavedText(i64),
     SavedImage(i64, PathBuf),
     SkippedSecret,
 }
@@ -105,6 +106,80 @@ impl HistoryManager {
 
     pub fn set_ocr_text(&self, id: i64, text: &str) {
         let _ = self.db.set_ocr_text(id, text);
+    }
+
+    /// Saves source context (app name, browser/Finder URL, page title) onto an item,
+    /// and embeds `kMDItemWhereFroms` onto the stored PNG file when a URL is present.
+    pub fn apply_source_to_item(&self, id: i64, source: &SourceContext, orig_path: Option<&Path>) {
+        let file_path_str = orig_path.map(|p| p.to_string_lossy().to_string());
+        let _ = self.db.set_item_source(
+            id,
+            source.app_name.as_deref(),
+            source.url.as_deref(),
+            source.title.as_deref(),
+            file_path_str.as_deref(),
+        );
+        if let Some(item) = self.get_item_by_id(id) {
+            if item.kind == ClipKind::Image {
+                if let Some(url) = source.url.as_deref() {
+                    let stored_png = self.images.image_path(&item.content_hash);
+                    if stored_png.exists() {
+                        let _ = screenshot_source::write_where_froms(&stored_png, url);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Imports a verified macOS screenshot file detected by the FSEvents watcher,
+    /// stores its source metadata in `screenshot_sources` and `items`, and embeds `kMDItemWhereFroms`.
+    pub fn import_file_screenshot(
+        &mut self,
+        file_path: &Path,
+        source: &SourceContext,
+        max_items: usize,
+    ) -> Result<(i64, PathBuf), String> {
+        let now = Utc::now().timestamp();
+        let file_str = file_path.to_string_lossy().to_string();
+        let _ = self.db.record_screenshot_source(
+            &file_str,
+            source.app_name.as_deref(),
+            source.title.as_deref(),
+            source.url.as_deref(),
+            now,
+        );
+
+        let raw_bytes = fs::read(file_path)
+            .map_err(|e| format!("Failed to read screenshot file: {e}"))?;
+        let is_png = file_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("png"));
+
+        let stored = if is_png && raw_bytes.len() <= crate::models::MAX_ITEM_BYTES {
+            self.images.save_png_bytes(&raw_bytes)?
+        } else {
+            let decoded = image::load_from_memory(&raw_bytes)
+                .map_err(|e| format!("Failed to decode screenshot image: {e}"))?
+                .to_rgba8();
+            let (w, h) = decoded.dimensions();
+            self.images.save_rgba(w, h, decoded.into_raw())?
+        };
+
+        let id = self
+            .db
+            .insert_image(
+                &stored.hash,
+                stored.width,
+                stored.height,
+                stored.png_byte_size,
+                now,
+            )
+            .map_err(|e| format!("Failed to insert screenshot into history: {e}"))?;
+
+        self.apply_source_to_item(id, source, Some(file_path));
+        self.enforce_limit(max_items);
+        Ok((id, self.images.image_path(&stored.hash)))
     }
 
     /// Returns `(id, full_png_path)` for images that have not been OCR-indexed yet.
@@ -266,10 +341,9 @@ impl HistoryManager {
                 if latest.as_deref() == Some(hash.as_str()) {
                     return PollResult::None;
                 }
-                if self.db.insert_text(&text, &hash, now).is_ok() {
-                    PollResult::SavedText
-                } else {
-                    PollResult::None
+                match self.db.insert_text(&text, &hash, now) {
+                    Ok(id) => PollResult::SavedText(id),
+                    Err(_) => PollResult::None,
                 }
             }
             ClipboardContent::ImagePng(png_bytes) => {
@@ -316,7 +390,10 @@ impl HistoryManager {
             }
         };
 
-        if matches!(result, PollResult::SavedText | PollResult::SavedImage(_, _)) {
+        if matches!(
+            result,
+            PollResult::SavedText(_) | PollResult::SavedImage(_, _)
+        ) {
             self.enforce_limit(max_items);
         }
         result

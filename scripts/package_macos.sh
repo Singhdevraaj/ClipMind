@@ -130,6 +130,8 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
     <false/>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>ClipMind checks the active browser tab, Finder folder, or app title when you capture a screenshot so it can save the source link locally and embed Finder's "Where from" metadata.</string>
 </dict>
 </plist>
 PLIST

@@ -7,6 +7,7 @@ mod image_store;
 mod macos;
 mod models;
 mod ocr;
+mod screenshot_source;
 mod shortcuts;
 mod ui;
 

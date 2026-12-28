@@ -33,11 +33,23 @@ impl Database {
                 image_width   INTEGER,
                 image_height  INTEGER,
                 byte_size     INTEGER NOT NULL,
-                created_at    INTEGER NOT NULL,
-                pinned        INTEGER NOT NULL DEFAULT 0,
-                ocr_text      TEXT
+                created_at       INTEGER NOT NULL,
+                pinned           INTEGER NOT NULL DEFAULT 0,
+                ocr_text         TEXT,
+                source_app       TEXT,
+                source_url       TEXT,
+                source_title     TEXT,
+                source_file_path TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_items_hash ON items(content_hash);
+
+            CREATE TABLE IF NOT EXISTS screenshot_sources (
+                file_path   TEXT PRIMARY KEY,
+                source_app  TEXT,
+                page_title  TEXT,
+                url         TEXT,
+                captured_at INTEGER NOT NULL
+            );
 
             CREATE TABLE IF NOT EXISTS settings (
                 key   TEXT PRIMARY KEY,
@@ -46,20 +58,24 @@ impl Database {
             ",
         )?;
 
-        // Migrate existing databases created before `pinned` and `ocr_text` were added.
+        // Migrate existing databases created before `pinned`, `ocr_text`, and source columns were added.
         let cols: HashSet<String> = self
             .conn
             .prepare("PRAGMA table_info(items)")?
             .query_map([], |row| row.get::<_, String>(1))?
             .filter_map(Result::ok)
             .collect();
-        if !cols.contains("pinned") {
-            self.conn
-                .execute("ALTER TABLE items ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0", [])?;
-        }
-        if !cols.contains("ocr_text") {
-            self.conn
-                .execute("ALTER TABLE items ADD COLUMN ocr_text TEXT", [])?;
+        for (col, ddl) in [
+            ("pinned", "ALTER TABLE items ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0"),
+            ("ocr_text", "ALTER TABLE items ADD COLUMN ocr_text TEXT"),
+            ("source_app", "ALTER TABLE items ADD COLUMN source_app TEXT"),
+            ("source_url", "ALTER TABLE items ADD COLUMN source_url TEXT"),
+            ("source_title", "ALTER TABLE items ADD COLUMN source_title TEXT"),
+            ("source_file_path", "ALTER TABLE items ADD COLUMN source_file_path TEXT"),
+        ] {
+            if !cols.contains(col) {
+                self.conn.execute(ddl, [])?;
+            }
         }
         self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_items_pinned_id ON items(pinned DESC, id DESC)",
@@ -108,7 +124,7 @@ impl Database {
 
     pub fn get_item_by_id(&self, id: i64) -> rusqlite::Result<Option<ClipItem>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT id, kind, text_content, content_hash, image_width, image_height, byte_size, created_at, pinned, ocr_text
+            "SELECT id, kind, text_content, content_hash, image_width, image_height, byte_size, created_at, pinned, ocr_text, source_app, source_url, source_title, source_file_path
              FROM items WHERE id = ?1",
         )?;
         stmt.query_row(params![id], Self::map_item_row).optional()
@@ -121,11 +137,19 @@ impl Database {
         let byte_size: i64 = row.get(6)?;
         let pinned: i64 = row.get(8)?;
         let ocr_text: Option<String> = row.get(9)?;
+        let source_app: Option<String> = row.get(10)?;
+        let source_url: Option<String> = row.get(11)?;
+        let source_title: Option<String> = row.get(12)?;
+        let source_file_path: Option<String> = row.get(13)?;
         Ok(ClipItem {
             id: row.get(0)?,
             kind: ClipKind::from_db(&kind_str),
             text_content: row.get(2)?,
             ocr_text,
+            source_app,
+            source_url,
+            source_title,
+            source_file_path,
             content_hash: row.get(3)?,
             image_width: w.map(|v| v as u32),
             image_height: h.map(|v| v as u32),
@@ -133,6 +157,42 @@ impl Database {
             created_at: row.get(7)?,
             pinned: pinned != 0,
         })
+    }
+
+    pub fn set_item_source(
+        &self,
+        id: i64,
+        app_name: Option<&str>,
+        url: Option<&str>,
+        title: Option<&str>,
+        file_path: Option<&str>,
+    ) -> rusqlite::Result<()> {
+        let mut stmt = self.conn.prepare_cached(
+            "UPDATE items SET source_app = ?1, source_url = ?2, source_title = ?3, source_file_path = COALESCE(?4, source_file_path) WHERE id = ?5",
+        )?;
+        stmt.execute(params![app_name, url, title, file_path, id])?;
+        Ok(())
+    }
+
+    pub fn record_screenshot_source(
+        &self,
+        file_path: &str,
+        source_app: Option<&str>,
+        page_title: Option<&str>,
+        url: Option<&str>,
+        captured_at: i64,
+    ) -> rusqlite::Result<()> {
+        let mut stmt = self.conn.prepare_cached(
+            "INSERT INTO screenshot_sources (file_path, source_app, page_title, url, captured_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(file_path) DO UPDATE SET
+               source_app = excluded.source_app,
+               page_title = excluded.page_title,
+               url = excluded.url,
+               captured_at = excluded.captured_at",
+        )?;
+        stmt.execute(params![file_path, source_app, page_title, url, captured_at])?;
+        Ok(())
     }
 
     pub fn set_ocr_text(&self, id: i64, ocr_text: &str) -> rusqlite::Result<()> {
@@ -179,43 +239,55 @@ impl Database {
 
         let sql = match (filter, query.is_empty()) {
             (HistoryFilter::All, true) => {
-                "SELECT id, kind, text_content, content_hash, image_width, image_height, byte_size, created_at, pinned, ocr_text
+                "SELECT id, kind, text_content, content_hash, image_width, image_height, byte_size, created_at, pinned, ocr_text, source_app, source_url, source_title, source_file_path
                  FROM items ORDER BY pinned DESC, id DESC"
             }
             (HistoryFilter::Pinned, true) => {
-                "SELECT id, kind, text_content, content_hash, image_width, image_height, byte_size, created_at, pinned, ocr_text
+                "SELECT id, kind, text_content, content_hash, image_width, image_height, byte_size, created_at, pinned, ocr_text, source_app, source_url, source_title, source_file_path
                  FROM items WHERE pinned = 1 ORDER BY id DESC"
             }
             (HistoryFilter::Text, true) => {
-                "SELECT id, kind, text_content, content_hash, image_width, image_height, byte_size, created_at, pinned, ocr_text
+                "SELECT id, kind, text_content, content_hash, image_width, image_height, byte_size, created_at, pinned, ocr_text, source_app, source_url, source_title, source_file_path
                  FROM items WHERE kind = 'text' ORDER BY pinned DESC, id DESC"
             }
             (HistoryFilter::Images, true) => {
-                "SELECT id, kind, text_content, content_hash, image_width, image_height, byte_size, created_at, pinned, ocr_text
+                "SELECT id, kind, text_content, content_hash, image_width, image_height, byte_size, created_at, pinned, ocr_text, source_app, source_url, source_title, source_file_path
                  FROM items WHERE kind = 'image' ORDER BY pinned DESC, id DESC"
             }
             (HistoryFilter::All, false) => {
-                "SELECT id, kind, text_content, content_hash, image_width, image_height, byte_size, created_at, pinned, ocr_text
+                "SELECT id, kind, text_content, content_hash, image_width, image_height, byte_size, created_at, pinned, ocr_text, source_app, source_url, source_title, source_file_path
                  FROM items
                  WHERE (kind = 'text' AND text_content LIKE ?1)
                     OR (kind = 'image' AND ocr_text LIKE ?1)
+                    OR source_app LIKE ?1
+                    OR source_title LIKE ?1
+                    OR source_url LIKE ?1
                  ORDER BY pinned DESC, id DESC"
             }
             (HistoryFilter::Text, false) => {
-                "SELECT id, kind, text_content, content_hash, image_width, image_height, byte_size, created_at, pinned, ocr_text
-                 FROM items WHERE kind = 'text' AND text_content LIKE ?1 ORDER BY pinned DESC, id DESC"
+                "SELECT id, kind, text_content, content_hash, image_width, image_height, byte_size, created_at, pinned, ocr_text, source_app, source_url, source_title, source_file_path
+                 FROM items
+                 WHERE kind = 'text'
+                   AND (text_content LIKE ?1 OR source_app LIKE ?1 OR source_title LIKE ?1 OR source_url LIKE ?1)
+                 ORDER BY pinned DESC, id DESC"
             }
             (HistoryFilter::Pinned, false) => {
-                "SELECT id, kind, text_content, content_hash, image_width, image_height, byte_size, created_at, pinned, ocr_text
+                "SELECT id, kind, text_content, content_hash, image_width, image_height, byte_size, created_at, pinned, ocr_text, source_app, source_url, source_title, source_file_path
                  FROM items
                  WHERE pinned = 1
                    AND ((kind = 'text' AND text_content LIKE ?1)
-                     OR (kind = 'image' AND ocr_text LIKE ?1))
+                     OR (kind = 'image' AND ocr_text LIKE ?1)
+                     OR source_app LIKE ?1
+                     OR source_title LIKE ?1
+                     OR source_url LIKE ?1)
                  ORDER BY id DESC"
             }
             (HistoryFilter::Images, false) => {
-                "SELECT id, kind, text_content, content_hash, image_width, image_height, byte_size, created_at, pinned, ocr_text
-                 FROM items WHERE kind = 'image' AND ocr_text LIKE ?1 ORDER BY pinned DESC, id DESC"
+                "SELECT id, kind, text_content, content_hash, image_width, image_height, byte_size, created_at, pinned, ocr_text, source_app, source_url, source_title, source_file_path
+                 FROM items
+                 WHERE kind = 'image'
+                   AND (ocr_text LIKE ?1 OR source_app LIKE ?1 OR source_title LIKE ?1 OR source_url LIKE ?1)
+                 ORDER BY pinned DESC, id DESC"
             }
         };
 

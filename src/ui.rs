@@ -21,6 +21,7 @@ use crate::models::{
     MIN_MAX_ITEMS,
 };
 use crate::ocr;
+use crate::screenshot_source::{self, CapturedFileScreenshot, SourceContext};
 use crate::shortcuts::{egui_event_to_shortcut, ShortcutController};
 
 /// High-contrast semantic palette supporting both Dark and Light macOS appearances.
@@ -243,6 +244,12 @@ pub struct ClipMindApp {
     ai_api_key: String,
     ai_testing: bool,
     ai_test_status: Option<(bool, String)>,
+    /// File-saved macOS screenshots detected by the FSEvents watcher.
+    file_screenshots: Arc<Mutex<Vec<CapturedFileScreenshot>>>,
+    /// Active source metadata captured asynchronously for clipboard items.
+    source_results: Arc<Mutex<Vec<(i64, SourceContext)>>>,
+    watched_screenshot_dir: Option<std::path::PathBuf>,
+    automation_warning: Option<String>,
 }
 
 impl ClipMindApp {
@@ -313,6 +320,20 @@ impl ClipMindApp {
         let ai_test_results: Arc<Mutex<Vec<Result<String, String>>>> =
             Arc::new(Mutex::new(Vec::new()));
         let ai_api_key = ai::load_api_key(settings.ai_provider);
+        let file_screenshots: Arc<Mutex<Vec<CapturedFileScreenshot>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let source_results: Arc<Mutex<Vec<(i64, SourceContext)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+
+        // Start FSEvents watcher on the user's configured macOS screenshot directory.
+        let fs_queue = Arc::clone(&file_screenshots);
+        let ctx_fs = cc.egui_ctx.clone();
+        let watched_screenshot_dir = screenshot_source::spawn_screenshot_watcher(move |shot| {
+            if let Ok(mut q) = fs_queue.lock() {
+                q.push(shot);
+            }
+            ctx_fs.request_repaint();
+        });
 
         // Gently backfill on-device OCR in background for any existing screenshots missing it.
         let pending_ocr = history.images_missing_ocr(100);
@@ -379,7 +400,23 @@ impl ClipMindApp {
             ai_api_key,
             ai_testing: false,
             ai_test_status: None,
+            file_screenshots,
+            source_results,
+            watched_screenshot_dir,
+            automation_warning: None,
         }
+    }
+
+    fn spawn_source_capture(&self, ctx: &egui::Context, id: i64) {
+        let queue = Arc::clone(&self.source_results);
+        let ctx_src = ctx.clone();
+        std::thread::spawn(move || {
+            let source = screenshot_source::capture_active_source();
+            if let Ok(mut q) = queue.lock() {
+                q.push((id, source));
+            }
+            ctx_src.request_repaint();
+        });
     }
 
     fn ai_config(&self) -> AiRequestConfig {
@@ -768,6 +805,63 @@ impl ClipMindApp {
             }
         }
 
+        // Drain completed active-source lookups for clipboard copies & screenshots.
+        let finished_sources: Vec<(i64, SourceContext)> = self
+            .source_results
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default();
+        if !finished_sources.is_empty() {
+            for (id, source) in finished_sources {
+                if let Some(warn) = source.permission_warning.as_ref() {
+                    self.automation_warning = Some(warn.clone());
+                }
+                self.history.apply_source_to_item(id, &source, None);
+                if let Some(pr) = self.preview.as_mut() {
+                    if pr.item.id == id {
+                        pr.item.source_app = source.app_name;
+                        pr.item.source_url = source.url;
+                        pr.item.source_title = source.title;
+                    }
+                }
+            }
+            self.reload_items();
+            if self.window_visible {
+                ctx.request_repaint();
+            }
+        }
+
+        // Drain newly detected macOS file-saved screenshots (Desktop / custom location).
+        let incoming_shots: Vec<CapturedFileScreenshot> = self
+            .file_screenshots
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default();
+        if !incoming_shots.is_empty() && !self.settings.monitoring_paused {
+            for shot in incoming_shots {
+                if let Some(warn) = shot.source.permission_warning.as_ref() {
+                    self.automation_warning = Some(warn.clone());
+                }
+                if let Ok((id, stored_png)) = self.history.import_file_screenshot(
+                    &shot.file_path,
+                    &shot.source,
+                    self.settings.max_items,
+                ) {
+                    self.spawn_ocr_for_image(ctx, id, stored_png);
+                    let src_label = shot
+                        .source
+                        .app_name
+                        .as_deref()
+                        .unwrap_or("macOS Screenshot");
+                    self.set_toast(format!("Saved screenshot source ({src_label})"));
+                }
+            }
+            self.reload_items();
+            if self.window_visible {
+                ctx.request_repaint();
+            }
+        }
+
         let poll_interval = if self.window_visible {
             Duration::from_millis(150)
         } else {
@@ -780,13 +874,15 @@ impl ClipMindApp {
                 self.settings.max_items,
                 self.settings.auto_skip_secrets,
             ) {
-                PollResult::SavedText => {
+                PollResult::SavedText(id) => {
+                    self.spawn_source_capture(ctx, id);
                     self.reload_items();
                     if self.window_visible {
                         ctx.request_repaint();
                     }
                 }
                 PollResult::SavedImage(id, path) => {
+                    self.spawn_source_capture(ctx, id);
                     self.spawn_ocr_for_image(ctx, id, path);
                     self.reload_items();
                     if self.window_visible {
@@ -1351,6 +1447,7 @@ impl ClipMindApp {
         let mut do_save_text: Option<bool> = None; // Some(also_copy)
         let mut do_copy_ocr = false;
         let mut do_rescan_ocr = false;
+        let mut do_open_source = false;
         let mut do_ai_action: Option<(AiAction, String)> = None;
         let mut do_apply_ai: Option<String> = None;
         let mut do_copy_ai: Option<String> = None;
@@ -1714,6 +1811,19 @@ impl ClipMindApp {
                                         .clicked()
                                     {
                                         do_rescan_ocr = true;
+                                    }
+                                    if item_snapshot.source_url.is_some()
+                                        || item_snapshot.source_file_path.is_some()
+                                    {
+                                        if ui
+                                            .add(small_tool_btn("Open Source", p))
+                                            .on_hover_text(
+                                                "Open the original browser tab, Finder folder, or kMDItemWhereFroms link",
+                                            )
+                                            .clicked()
+                                        {
+                                            do_open_source = true;
+                                        }
                                     }
                                 }
                             });
@@ -2144,6 +2254,29 @@ impl ClipMindApp {
             if self.clipboard.write_text(&text).is_ok() {
                 self.history.sync_change_count();
                 self.set_toast("Copied AI result to clipboard!");
+            }
+        } else if do_open_source {
+            let open_res = if let Some(orig) = item_snapshot.source_file_path.as_deref() {
+                screenshot_source::open_screenshot_source(std::path::Path::new(orig)).or_else(
+                    |_| {
+                        let stored = self.history.image_path(&item_snapshot.content_hash);
+                        screenshot_source::open_screenshot_source(&stored)
+                    },
+                )
+            } else {
+                let stored = self.history.image_path(&item_snapshot.content_hash);
+                screenshot_source::open_screenshot_source(&stored)
+            };
+            let final_res = open_res.or_else(|_| {
+                if let Some(url) = item_snapshot.source_url.as_deref() {
+                    screenshot_source::open_url(url).map(|()| url.to_string())
+                } else {
+                    Err("No source URL saved for this item.".to_string())
+                }
+            });
+            match final_res {
+                Ok(_) => self.set_toast("Opened original source!"),
+                Err(err) => self.set_toast(err),
             }
         } else if do_copy_ocr {
             if let Some(ocr_txt) = item_snapshot.ocr_text.as_deref() {
@@ -2719,6 +2852,31 @@ impl ClipMindApp {
                                     .size(12.0)
                                     .color(p.text_secondary),
                                 );
+                                if let Some(watch_dir) = &self.watched_screenshot_dir {
+                                    ui.add_space(4.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!(
+                                                "Watching screenshots: {}",
+                                                watch_dir.to_string_lossy()
+                                            ))
+                                            .size(11.0)
+                                            .color(p.accent_green),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                if let Some(warn) = &self.automation_warning {
+                                    ui.add_space(4.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!("⚠ {warn}"))
+                                                .size(11.0)
+                                                .color(p.accent_amber),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
                                 ui.add_space(8.0);
                                 let mut mask_secrets = self.settings.mask_secrets;
                                 if ui
@@ -3134,6 +3292,43 @@ fn draw_clip_card(
             .scope(|ui| {
                 ui.set_width(inner_w);
                 ui.set_max_width(inner_w);
+
+                // Source badge (browser / Finder / System Settings / active app) when available.
+                if item.source_app.is_some() || item.source_title.is_some() {
+                    ui.horizontal(|ui| {
+                        let label = item
+                            .source_app
+                            .as_deref()
+                            .unwrap_or("Source");
+                        let has_url = item.source_url.is_some();
+                        let badge_color = if has_url {
+                            p.accent_blue_text
+                        } else {
+                            p.text_secondary
+                        };
+                        Frame::new()
+                            .fill(badge_color.linear_multiply(if p.is_dark { 0.16 } else { 0.10 }))
+                            .corner_radius(CornerRadius::same(5))
+                            .inner_margin(Margin::symmetric(6, 1))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(format!("From: {label}"))
+                                        .size(9.5)
+                                        .strong()
+                                        .color(badge_color),
+                                );
+                            });
+                        if let Some(title) = item.source_title.as_deref() {
+                            let short: String = title.chars().take(48).collect();
+                            ui.label(
+                                RichText::new(short)
+                                    .size(10.5)
+                                    .color(p.text_muted),
+                            );
+                        }
+                    });
+                    ui.add_space(3.0);
+                }
 
                 // Secondary row: smart auto-tags, live color swatch, OCR badge & secret warning.
                 if let Some(cls) = classification.as_ref() {

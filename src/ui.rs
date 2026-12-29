@@ -120,10 +120,10 @@ impl Palette {
 }
 
 const SHORTCUT_PRESETS: &[(&str, &str)] = &[
+    ("Cmd+Shift+V", "⌘ ⇧ V"),
     ("Ctrl+Option+V", "⌃ ⌥ V"),
     ("Cmd+Shift+Space", "⌘ ⇧ Space"),
     ("Option+Space", "⌥ Space"),
-    ("Cmd+Option+C", "⌘ ⌥ C"),
 ];
 
 struct TrayMenuIds {
@@ -218,6 +218,10 @@ pub struct ClipMindApp {
     /// Re-applies fullscreen overlay level/behavior for a few frames after showing
     /// because `winit` may reset NSWindow flags when processing `ViewportCommand::Visible(true)`.
     enforce_overlay_frames: u8,
+    /// Previous frontmost app PID saved before opening the popup so focus returns cleanly on dismiss.
+    prev_frontmost_pid: Option<i32>,
+    popup_opened_at: Option<Instant>,
+    became_active_since_show: bool,
     allow_quit: bool,
     confirm_clear: bool,
     recording_shortcut: bool,
@@ -378,6 +382,9 @@ impl ClipMindApp {
             was_app_active: !start_hidden,
             pending_initial_show: !start_hidden,
             enforce_overlay_frames: if start_hidden { 0 } else { 4 },
+            prev_frontmost_pid: None,
+            popup_opened_at: (!start_hidden).then(Instant::now),
+            became_active_since_show: !start_hidden,
             allow_quit: false,
             confirm_clear: false,
             recording_shortcut: false,
@@ -530,11 +537,23 @@ impl ClipMindApp {
     }
 
     fn show_window(&mut self, ctx: &egui::Context) {
+        self.open_popup(ctx, false);
+    }
+
+    fn open_popup(&mut self, ctx: &egui::Context, near_cursor: bool) {
+        if let Some(pid) = macos::capture_previous_frontmost_pid() {
+            self.prev_frontmost_pid = Some(pid);
+        }
         self.window_visible = true;
         self.was_app_active = true;
+        self.became_active_since_show = false;
+        self.popup_opened_at = Some(Instant::now());
         self.enforce_overlay_frames = 4;
         self.focus_search_next_frame = self.tab == UiTab::History && self.preview.is_none();
         self.reload_items();
+        if near_cursor {
+            macos::position_window_near_cursor();
+        }
         macos::unhide_app();
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
@@ -544,12 +563,24 @@ impl ClipMindApp {
     }
 
     fn hide_window(&mut self, ctx: &egui::Context) {
+        self.dismiss_popup(ctx, true);
+    }
+
+    fn dismiss_popup(&mut self, ctx: &egui::Context, restore_focus: bool) {
+        let prev_pid = self.prev_frontmost_pid.take();
         self.window_visible = false;
         self.recording_shortcut = false;
         self.confirm_clear = false;
+        self.popup_opened_at = None;
+        self.became_active_since_show = false;
         self.preview = None;
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         macos::hide_app();
+        if restore_focus {
+            if let Some(pid) = prev_pid {
+                macos::restore_previous_app(pid);
+            }
+        }
         self.was_app_active = macos::is_app_active();
     }
 
@@ -598,9 +629,9 @@ impl ClipMindApp {
 
     fn toggle_window(&mut self, ctx: &egui::Context) {
         if self.window_visible {
-            self.hide_window(ctx);
+            self.dismiss_popup(ctx, true);
         } else {
-            self.show_window(ctx);
+            self.open_popup(ctx, true);
         }
     }
 
@@ -664,8 +695,20 @@ impl ClipMindApp {
         }
 
         let app_active_now = macos::is_app_active();
-        if !self.window_visible && app_active_now && !self.was_app_active {
-            self.show_window(ctx);
+        if self.window_visible && app_active_now {
+            self.became_active_since_show = true;
+        } else if self.window_visible
+            && !app_active_now
+            && self.became_active_since_show
+            && !self.recording_shortcut
+            && self
+                .popup_opened_at
+                .is_some_and(|t| t.elapsed() >= Duration::from_millis(350))
+        {
+            // Clicked outside the popup -> dismiss quietly without pulling focus back.
+            self.dismiss_popup(ctx, false);
+        } else if !self.window_visible && app_active_now && !self.was_app_active {
+            self.open_popup(ctx, false);
         }
         self.was_app_active = app_active_now;
 

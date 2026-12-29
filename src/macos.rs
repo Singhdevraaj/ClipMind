@@ -68,6 +68,99 @@ pub fn pasteboard_png_len() -> Option<usize> {
     None
 }
 
+/// Returns the PID of the currently active application if it is not ClipMind itself,
+/// so we can restore focus back to it when the popup is dismissed.
+#[cfg(target_os = "macos")]
+pub fn capture_previous_frontmost_pid() -> Option<i32> {
+    use objc2_app_kit::NSWorkspace;
+
+    let app = NSWorkspace::sharedWorkspace().frontmostApplication()?;
+    let bid = app.bundleIdentifier().map(|s| s.to_string());
+    let pid = app.processIdentifier();
+    if pid == std::process::id() as i32 || bid.as_deref() == Some("com.clipmind.app") {
+        return None;
+    }
+    Some(pid)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn capture_previous_frontmost_pid() -> Option<i32> {
+    None
+}
+
+/// Restores keyboard focus to the application that was active before the popup opened.
+#[cfg(target_os = "macos")]
+pub fn restore_previous_app(pid: i32) {
+    use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
+
+    if pid <= 0 || pid == std::process::id() as i32 {
+        return;
+    }
+    if let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) {
+        #[allow(deprecated)]
+        let _ = app.activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn restore_previous_app(_pid: i32) {}
+
+/// Positions the floating popup near the mouse cursor on the active monitor,
+/// clamped cleanly inside that screen's visible frame (similar to Windows Win + V).
+#[cfg(target_os = "macos")]
+pub fn position_window_near_cursor() {
+    use objc2_app_kit::{NSEvent, NSScreen};
+    use objc2_foundation::NSPoint;
+
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let windows = app.windows();
+    let Some(window) = windows.iter().next() else {
+        return;
+    };
+
+    let mouse = NSEvent::mouseLocation();
+    let screens = NSScreen::screens(mtm);
+    let target_screen = screens
+        .iter()
+        .find(|s| {
+            let f = s.frame();
+            mouse.x >= f.origin.x
+                && mouse.x <= f.origin.x + f.size.width
+                && mouse.y >= f.origin.y
+                && mouse.y <= f.origin.y + f.size.height
+        })
+        .or_else(|| screens.iter().next());
+
+    let Some(screen) = target_screen else {
+        return;
+    };
+
+    let visible = screen.visibleFrame();
+    let win_frame = window.frame();
+    let w = win_frame.size.width.max(300.0);
+    let h = win_frame.size.height.max(300.0);
+
+    // Center horizontally around cursor, place slightly below cursor (clamped to visible screen).
+    let mut x = mouse.x - (w * 0.5);
+    let mut y = mouse.y - h + 32.0;
+
+    let min_x = visible.origin.x + 12.0;
+    let max_x = (visible.origin.x + visible.size.width - w - 12.0).max(min_x);
+    let min_y = visible.origin.y + 12.0;
+    let max_y = (visible.origin.y + visible.size.height - h - 12.0).max(min_y);
+
+    x = x.clamp(min_x, max_x);
+    y = y.clamp(min_y, max_y);
+
+    window.setFrameOrigin(NSPoint::new(x, y));
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn position_window_near_cursor() {}
+
 /// Configures ClipMind's macOS window(s) to appear across all Spaces and float
 /// cleanly on top of fullscreen apps (Chrome, VS Code, Antigravity, videos, etc.)
 /// without kicking you out of fullscreen.
@@ -77,7 +170,8 @@ pub fn configure_fullscreen_overlay() {
         let app = NSApplication::sharedApplication(mtm);
         let behavior = NSWindowCollectionBehavior::CanJoinAllSpaces
             | NSWindowCollectionBehavior::FullScreenAuxiliary
-            | NSWindowCollectionBehavior::Stationary;
+            | NSWindowCollectionBehavior::Stationary
+            | NSWindowCollectionBehavior::IgnoresCycle;
         let windows = app.windows();
         for window in windows.iter() {
             window.setCollectionBehavior(behavior);
@@ -97,7 +191,8 @@ pub fn bring_to_front_over_fullscreen() {
         let app = NSApplication::sharedApplication(mtm);
         let behavior = NSWindowCollectionBehavior::CanJoinAllSpaces
             | NSWindowCollectionBehavior::FullScreenAuxiliary
-            | NSWindowCollectionBehavior::Stationary;
+            | NSWindowCollectionBehavior::Stationary
+            | NSWindowCollectionBehavior::IgnoresCycle;
         let windows = app.windows();
         for window in windows.iter() {
             window.setCollectionBehavior(behavior);
@@ -163,7 +258,8 @@ pub fn unhide_app() {
         let app = NSApplication::sharedApplication(mtm);
         let behavior = NSWindowCollectionBehavior::CanJoinAllSpaces
             | NSWindowCollectionBehavior::FullScreenAuxiliary
-            | NSWindowCollectionBehavior::Stationary;
+            | NSWindowCollectionBehavior::Stationary
+            | NSWindowCollectionBehavior::IgnoresCycle;
         for window in app.windows().iter() {
             window.setCollectionBehavior(behavior);
             window.setLevel(NSStatusWindowLevel);

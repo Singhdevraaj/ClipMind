@@ -4,7 +4,7 @@ use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 pub const DEFAULT_MAX_ITEMS: usize = 100;
 pub const MIN_MAX_ITEMS: usize = 10;
 pub const MAX_MAX_ITEMS: usize = 500;
-pub const DEFAULT_SHORTCUT: &str = "Ctrl+Option+V";
+pub const DEFAULT_SHORTCUT: &str = "Cmd+Shift+V";
 /// Maximum allowed saved size per copied text or encoded PNG image item (10 MB).
 pub const MAX_ITEM_BYTES: usize = 10 * 1024 * 1024;
 /// Safety cap for raw decoded RGBA bytes before PNG compression (avoids OOM on huge bitmaps).
@@ -531,10 +531,10 @@ mod tests {
 
     #[test]
     fn shortcut_parse_and_display() {
-        let sc = ParsedShortcut::parse("Ctrl+Option+V").unwrap();
-        assert!(sc.ctrl && sc.alt && !sc.shift && !sc.cmd);
-        assert_eq!(sc.display_string(), "Ctrl+Option+V");
-        assert_eq!(sc.keycap_symbols(), vec!["⌃", "⌥", "V"]);
+        let sc = ParsedShortcut::parse("Cmd+Shift+V").unwrap();
+        assert!(!sc.ctrl && !sc.alt && sc.shift && sc.cmd);
+        assert_eq!(sc.display_string(), "Shift+Cmd+V");
+        assert_eq!(sc.keycap_symbols(), vec!["⇧", "⌘", "V"]);
 
         let cmd_space = ParsedShortcut::parse("cmd+shift+space").unwrap();
         assert_eq!(cmd_space.display_string(), "Shift+Cmd+Space");

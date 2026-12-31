@@ -1415,6 +1415,12 @@ impl ClipMindApp {
                         ctx.request_repaint();
                     }
                 }
+                PollResult::SkippedConcealed => {
+                    self.set_toast("Skipped concealed / password copy");
+                    if self.window_visible {
+                        ctx.request_repaint();
+                    }
+                }
                 PollResult::None => {}
             }
         }

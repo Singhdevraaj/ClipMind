@@ -22,6 +22,7 @@ pub enum PollResult {
     SavedImage(i64, PathBuf),
     SkippedSecret,
     SkippedExcludedApp(String),
+    SkippedConcealed,
 }
 
 pub enum BundleCopyOutcome {
@@ -645,6 +646,15 @@ impl HistoryManager {
         if self.pending_change_count != Some(current) {
             self.pending_change_count = Some(current);
             self.pending_retries = 0;
+        }
+
+        // Respect macOS pasteboard privacy/transient markers *before* reading content bytes
+        // (prevents race leaks when copying in 1Password/Bitwarden and switching apps immediately).
+        if crate::macos::pasteboard_has_concealed_marker() {
+            self.last_change_count = current;
+            self.pending_change_count = None;
+            self.pending_retries = 0;
+            return PollResult::SkippedConcealed;
         }
 
         // Check app-level exclusion rules *before* reading/persisting clipboard content!

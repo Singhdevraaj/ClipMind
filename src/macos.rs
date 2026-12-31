@@ -88,6 +88,30 @@ pub fn capture_previous_frontmost_pid() -> Option<i32> {
     None
 }
 
+/// Returns `(localized_name, bundle_identifier)` for the currently frontmost macOS app,
+/// used to enforce app-level clipboard exclusion rules *before* saving any copied content.
+#[cfg(target_os = "macos")]
+pub fn frontmost_app_identity() -> Option<(String, Option<String>)> {
+    use objc2_app_kit::NSWorkspace;
+
+    let app = NSWorkspace::sharedWorkspace().frontmostApplication()?;
+    let name = app
+        .localizedName()
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    let bundle_id = app.bundleIdentifier().map(|s| s.to_string());
+    if name.is_empty() && bundle_id.is_none() {
+        None
+    } else {
+        Some((name, bundle_id))
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn frontmost_app_identity() -> Option<(String, Option<String>)> {
+    None
+}
+
 /// Restores keyboard focus to the application that was active before the popup opened.
 #[cfg(target_os = "macos")]
 pub fn restore_previous_app(pid: i32) {
@@ -161,11 +185,154 @@ pub fn position_window_near_cursor() {
 #[cfg(not(target_os = "macos"))]
 pub fn position_window_near_cursor() {}
 
+/// Applies compact Spotlight/Raycast-style native macOS chrome while preserving
+/// native rounded corners, drop shadow, resize handles, and fullscreen overlay support.
+#[cfg(target_os = "macos")]
+pub fn apply_compact_chrome() {
+    use objc2_app_kit::{NSWindowStyleMask, NSWindowTitleVisibility};
+
+    if let Some(mtm) = objc2::MainThreadMarker::new() {
+        let app = NSApplication::sharedApplication(mtm);
+        for window in app.windows().iter() {
+            let current = window.styleMask();
+            let desired = current | NSWindowStyleMask::FullSizeContentView;
+            if desired != current {
+                window.setStyleMask(desired);
+            }
+            window.setTitlebarAppearsTransparent(true);
+            window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+            window.setHasShadow(true);
+            window.setMovableByWindowBackground(false);
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn apply_compact_chrome() {}
+
+/// Smoothly adjusts window opacity (`0.0..=1.0`) for subtle popup open/close fade animations.
+#[cfg(target_os = "macos")]
+pub fn set_window_alpha(alpha: f64) {
+    let clamped = alpha.clamp(0.0, 1.0);
+    if let Some(mtm) = objc2::MainThreadMarker::new() {
+        let app = NSApplication::sharedApplication(mtm);
+        for window in app.windows().iter() {
+            window.setAlphaValue(clamped);
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn set_window_alpha(_alpha: f64) {}
+
+/// Returns the current macOS window origin `(x, y)` (bottom-left coordinates).
+#[cfg(target_os = "macos")]
+pub fn get_window_origin() -> Option<(f64, f64)> {
+    let mtm = objc2::MainThreadMarker::new()?;
+    let app = NSApplication::sharedApplication(mtm);
+    let window = app.windows().iter().next()?;
+    let origin = window.frame().origin;
+    Some((origin.x, origin.y))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn get_window_origin() -> Option<(f64, f64)> {
+    None
+}
+
+/// Moves the macOS window origin `(x, y)` instantaneously (used for tiny 10px glide animations).
+#[cfg(target_os = "macos")]
+pub fn set_window_origin(x: f64, y: f64) {
+    use objc2_foundation::NSPoint;
+    if let Some(mtm) = objc2::MainThreadMarker::new() {
+        let app = NSApplication::sharedApplication(mtm);
+        if let Some(window) = app.windows().iter().next() {
+            window.setFrameOrigin(NSPoint::new(x, y));
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn set_window_origin(_x: f64, _y: f64) {}
+
+/// Hardware-accelerated native macOS resize transition between Quick Popup and Full App modes.
+/// Uses zero extra CPU or RAM via Core Animation (`setFrame:display:animate:`).
+#[cfg(target_os = "macos")]
+pub fn set_window_size_animated(width: f64, height: f64, center_on_screen: bool, animate: bool) {
+    use objc2_app_kit::NSScreen;
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let Some(window) = app.windows().iter().next() else {
+        return;
+    };
+
+    let current = window.frame();
+    let target_screen = window.screen().or_else(|| NSScreen::mainScreen(mtm));
+    let (mut x, mut y) = if center_on_screen {
+        if let Some(ref scr) = target_screen {
+            let v = scr.visibleFrame();
+            (
+                v.origin.x + (v.size.width - width) * 0.5,
+                v.origin.y + (v.size.height - height) * 0.5,
+            )
+        } else {
+            (current.origin.x, current.origin.y)
+        }
+    } else {
+        // Keep top edge pinned smoothly so Quick Popup stays anchored below cursor/menu bar.
+        let top = current.origin.y + current.size.height;
+        (current.origin.x, top - height)
+    };
+
+    if let Some(ref scr) = target_screen {
+        let v = scr.visibleFrame();
+        let min_x = v.origin.x + 12.0;
+        let max_x = (v.origin.x + v.size.width - width - 12.0).max(min_x);
+        let min_y = v.origin.y + 12.0;
+        let max_y = (v.origin.y + v.size.height - height - 12.0).max(min_y);
+        x = x.clamp(min_x, max_x);
+        y = y.clamp(min_y, max_y);
+    }
+
+    let target = NSRect::new(NSPoint::new(x, y), NSSize::new(width, height));
+    window.setFrame_display_animate(target, true, animate);
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn set_window_size_animated(_width: f64, _height: f64, _center_on_screen: bool, _animate: bool) {}
+
+/// Configures ClipMind as a normal desktop window for Full App mode (non-fullscreen-overlay).
+#[cfg(target_os = "macos")]
+pub fn configure_normal_window() {
+    use objc2_app_kit::NSNormalWindowLevel;
+
+    apply_compact_chrome();
+    if let Some(mtm) = objc2::MainThreadMarker::new() {
+        let app = NSApplication::sharedApplication(mtm);
+        for window in app.windows().iter() {
+            window.setCollectionBehavior(NSWindowCollectionBehavior::Default);
+            window.setLevel(NSNormalWindowLevel);
+            window.setHidesOnDeactivate(false);
+            window.makeKeyAndOrderFront(None);
+        }
+        #[allow(deprecated)]
+        app.activateIgnoringOtherApps(true);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn configure_normal_window() {}
+
 /// Configures ClipMind's macOS window(s) to appear across all Spaces and float
 /// cleanly on top of fullscreen apps (Chrome, VS Code, Antigravity, videos, etc.)
 /// without kicking you out of fullscreen.
 #[cfg(target_os = "macos")]
 pub fn configure_fullscreen_overlay() {
+    apply_compact_chrome();
     if let Some(mtm) = objc2::MainThreadMarker::new() {
         let app = NSApplication::sharedApplication(mtm);
         let behavior = NSWindowCollectionBehavior::CanJoinAllSpaces
@@ -187,6 +354,7 @@ pub fn configure_fullscreen_overlay() {}
 /// Brings ClipMind's window straight to the front directly over any fullscreen app Space.
 #[cfg(target_os = "macos")]
 pub fn bring_to_front_over_fullscreen() {
+    apply_compact_chrome();
     if let Some(mtm) = objc2::MainThreadMarker::new() {
         let app = NSApplication::sharedApplication(mtm);
         let behavior = NSWindowCollectionBehavior::CanJoinAllSpaces

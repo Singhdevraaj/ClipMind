@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -9,7 +10,10 @@ use crate::clipboard::{ClipboardContent, ReadOutcome, SystemClipboard};
 use crate::database::Database;
 use crate::image_store::{sha256_bytes, sha256_text, ImageStore};
 use crate::macos::ensure_private_dir;
-use crate::models::{AppSettings, ClipItem, ClipKind, HistoryFilter, StorageStats};
+use crate::models::{
+    AppSettings, ClipItem, ClipKind, Collection, ExcludedApp, HistoryFilter, ItemGroup, Note,
+    RetentionPolicy, SearchFilters, SearchHit, StorageStats,
+};
 use crate::screenshot_source::{self, SourceContext};
 
 pub enum PollResult {
@@ -17,6 +21,7 @@ pub enum PollResult {
     SavedText(i64),
     SavedImage(i64, PathBuf),
     SkippedSecret,
+    SkippedExcludedApp(String),
 }
 
 pub enum BundleCopyOutcome {
@@ -77,10 +82,339 @@ impl HistoryManager {
     pub fn save_settings(&self, settings: &AppSettings) {
         self.db.save_settings(settings);
         self.enforce_limit(settings.max_items);
+        self.enforce_retention(settings.retention);
     }
 
     pub fn list(&self, filter: HistoryFilter, search: &str) -> Vec<ClipItem> {
         self.db.list_items(filter, search).unwrap_or_default()
+    }
+
+    pub fn search(&self, query: &str, filters: &SearchFilters) -> Vec<SearchHit> {
+        self.db.search_items(query, filters).unwrap_or_default()
+    }
+
+    pub fn distinct_source_apps(&self) -> Vec<String> {
+        self.db.distinct_source_apps().unwrap_or_default()
+    }
+
+    pub fn list_collections(&self) -> Vec<Collection> {
+        self.db.list_collections().unwrap_or_default()
+    }
+
+    pub fn create_collection(&self, name: &str) -> Result<i64, String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("Collection name cannot be empty".to_string());
+        }
+        self.db
+            .create_collection(trimmed, Utc::now().timestamp())
+            .map_err(|e| format!("Could not create collection: {e}"))
+    }
+
+    pub fn ensure_collection_by_name(&self, name: &str) -> Result<i64, String> {
+        self.db
+            .ensure_collection_by_name(name, Utc::now().timestamp())
+            .map_err(|e| format!("Could not open collection: {e}"))
+    }
+
+    pub fn rename_collection(&self, id: i64, new_name: &str) -> Result<(), String> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err("Collection name cannot be empty".to_string());
+        }
+        self.db
+            .rename_collection(id, trimmed)
+            .map_err(|e| format!("Could not rename collection: {e}"))
+    }
+
+    pub fn delete_collection(&self, id: i64) {
+        let _ = self.db.delete_collection(id);
+    }
+
+    pub fn add_item_to_collection(&self, collection_id: i64, item_id: i64) {
+        let _ = self
+            .db
+            .add_item_to_collection(collection_id, item_id, Utc::now().timestamp());
+    }
+
+    /// Creates a permanent pinned text snippet directly inside a collection/board
+    /// (email signatures, links, commands, prompts, addresses — protected from pruning & Clear All).
+    pub fn add_snippet_to_collection(
+        &self,
+        collection_id: i64,
+        text: &str,
+    ) -> Result<i64, String> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err("Snippet cannot be empty".to_string());
+        }
+        if trimmed.len() > crate::models::MAX_ITEM_BYTES {
+            return Err(format!(
+                "Snippet exceeds the {} MB limit",
+                crate::models::MAX_ITEM_BYTES / (1024 * 1024)
+            ));
+        }
+        let now = Utc::now().timestamp();
+        let hash = sha256_text(trimmed);
+        let id = self
+            .db
+            .insert_text(trimmed, &hash, now)
+            .map_err(|e| format!("Could not save snippet: {e}"))?;
+        let _ = self.db.set_pinned(id, true);
+        let _ = self.db.add_item_to_collection(collection_id, id, now);
+        Ok(id)
+    }
+
+    pub fn remove_item_from_collection(&self, collection_id: i64, item_id: i64) {
+        let _ = self.db.remove_item_from_collection(collection_id, item_id);
+    }
+
+    pub fn collection_memberships(&self) -> HashMap<i64, HashSet<i64>> {
+        self.db.collection_memberships().unwrap_or_default()
+    }
+
+    pub fn dismiss_collection_suggestion(&self, item_id: i64, collection_name: &str) {
+        let _ = self
+            .db
+            .dismiss_collection_suggestion(item_id, collection_name);
+    }
+
+    pub fn list_dismissed_suggestions(&self) -> HashSet<(i64, String)> {
+        self.db.list_dismissed_suggestions().unwrap_or_default()
+    }
+
+    pub fn export_collection_to_file(&self, collection_id: i64, name: &str) -> Result<PathBuf, String> {
+        let md = self
+            .db
+            .export_collection_markdown(collection_id)
+            .map_err(|e| format!("Export failed: {e}"))?
+            .ok_or_else(|| "Collection not found".to_string())?;
+        let exports_dir = self.data_dir.join("exports");
+        ensure_private_dir(&exports_dir)
+            .map_err(|e| format!("Could not create exports folder: {e}"))?;
+        let safe_name: String = name
+            .chars()
+            .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        let file = exports_dir.join(format!(
+            "{}_{}.md",
+            if safe_name.is_empty() { "collection" } else { &safe_name },
+            Utc::now().format("%Y%m%d_%H%M%S")
+        ));
+        fs::write(&file, md).map_err(|e| format!("Could not write export file: {e}"))?;
+        Ok(file)
+    }
+
+    pub fn list_groups(&self) -> Vec<ItemGroup> {
+        self.db.list_groups().unwrap_or_default()
+    }
+
+    pub fn create_group(&self, name: &str, item_ids: &[i64]) -> Result<i64, String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("Group name cannot be empty".to_string());
+        }
+        self.db
+            .create_group(trimmed, item_ids, Utc::now().timestamp())
+            .map_err(|e| format!("Could not create group: {e}"))
+    }
+
+    pub fn remove_item_from_group(&self, group_id: i64, item_id: i64) {
+        let _ = self.db.remove_item_from_group(group_id, item_id);
+    }
+
+    pub fn delete_group(&self, group_id: i64) {
+        let _ = self.db.delete_group(group_id);
+    }
+
+    pub fn list_excluded_apps(&self) -> Vec<ExcludedApp> {
+        self.db.list_excluded_apps().unwrap_or_default()
+    }
+
+    pub fn add_excluded_app(&self, pattern: &str, display_name: &str) -> Result<i64, String> {
+        if pattern.trim().is_empty() {
+            return Err("App name or bundle ID cannot be empty".to_string());
+        }
+        self.db
+            .add_excluded_app(pattern, display_name, Utc::now().timestamp())
+            .map_err(|e| format!("Could not add exclusion: {e}"))
+    }
+
+    pub fn remove_excluded_app(&self, id: i64) {
+        let _ = self.db.remove_excluded_app(id);
+    }
+
+    pub fn enforce_retention(&self, policy: RetentionPolicy) -> usize {
+        let now = Utc::now().timestamp();
+        match self.db.prune_by_retention(policy, now) {
+            Ok(orphans) => {
+                let n = orphans.len();
+                for hash in orphans {
+                    self.images.delete(&hash);
+                }
+                n
+            }
+            Err(_) => 0,
+        }
+    }
+
+    pub fn list_notes(&self) -> Vec<Note> {
+        self.db.list_notes().unwrap_or_default()
+    }
+
+    pub fn create_note(&self, title: &str, body_markdown: &str) -> Result<i64, String> {
+        let final_title = if title.trim().is_empty() {
+            "ClipMind Note"
+        } else {
+            title.trim()
+        };
+        self.db
+            .create_note(final_title, body_markdown, Utc::now().timestamp())
+            .map_err(|e| format!("Failed to save note: {e}"))
+    }
+
+    pub fn update_note(&self, id: i64, title: &str, body_markdown: &str) -> Result<(), String> {
+        let final_title = if title.trim().is_empty() {
+            "ClipMind Note"
+        } else {
+            title.trim()
+        };
+        self.db
+            .update_note(id, final_title, body_markdown, Utc::now().timestamp())
+            .map_err(|e| format!("Failed to update note: {e}"))
+    }
+
+    pub fn delete_note(&self, id: i64) {
+        let _ = self.db.delete_note(id);
+    }
+
+    pub fn export_note_to_file(&self, title: &str, markdown: &str, as_txt: bool) -> Result<PathBuf, String> {
+        let exports_dir = self.data_dir.join("exports");
+        ensure_private_dir(&exports_dir)
+            .map_err(|e| format!("Could not create exports folder: {e}"))?;
+        let safe_name: String = title
+            .chars()
+            .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        let (ext, content) = if as_txt {
+            ("txt", crate::screenshot_intel::markdown_to_plain_text(markdown))
+        } else {
+            ("md", markdown.to_string())
+        };
+        let file = exports_dir.join(format!(
+            "{}_{}.{ext}",
+            if safe_name.is_empty() { "note" } else { &safe_name },
+            Utc::now().format("%Y%m%d_%H%M%S")
+        ));
+        fs::write(&file, content).map_err(|e| format!("Could not export note: {e}"))?;
+        Ok(file)
+    }
+
+    pub fn record_ocr_failure(&self, item_id: i64, err: &str) {
+        let _ = self.db.record_ocr_failure(item_id, err);
+    }
+
+    pub fn clear_ocr_failure(&self, item_id: i64) {
+        let _ = self.db.clear_ocr_failure(item_id);
+    }
+
+    pub fn failed_ocr_items(&self) -> Vec<(i64, PathBuf)> {
+        self.db
+            .list_failed_ocr_items()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(id, hash, _)| (id, self.images.image_path(&hash)))
+            .filter(|(_, p)| p.exists())
+            .collect()
+    }
+
+    pub fn list_workflows(&self) -> Vec<crate::workflows::Workflow> {
+        self.db.list_workflows().unwrap_or_default()
+    }
+
+    pub fn create_workflow(
+        &self,
+        name: &str,
+        steps: &[crate::workflows::WorkflowStep],
+    ) -> Result<i64, String> {
+        if name.trim().is_empty() {
+            return Err("Workflow name cannot be empty".to_string());
+        }
+        self.db
+            .create_workflow(name, true, steps)
+            .map_err(|e| format!("Failed creating workflow: {e}"))
+    }
+
+    pub fn update_workflow(
+        &self,
+        id: i64,
+        name: &str,
+        enabled: bool,
+        steps: &[crate::workflows::WorkflowStep],
+    ) -> Result<(), String> {
+        if name.trim().is_empty() {
+            return Err("Workflow name cannot be empty".to_string());
+        }
+        self.db
+            .update_workflow(id, name, enabled, steps)
+            .map_err(|e| format!("Failed updating workflow: {e}"))
+    }
+
+    pub fn delete_workflow(&self, id: i64) {
+        let _ = self.db.delete_workflow(id);
+    }
+
+    /// Exports multiple selected items into a timestamped folder with ordered files + `index.md`.
+    pub fn export_bundle_to_folder(&self, ordered_ids: &[i64]) -> Result<PathBuf, String> {
+        let mut items = Vec::with_capacity(ordered_ids.len());
+        for &id in ordered_ids {
+            if let Some(it) = self.get_item_by_id(id) {
+                items.push(it);
+            }
+        }
+        if items.is_empty() {
+            return Err("No selected items to export".to_string());
+        }
+        let dir = self
+            .data_dir
+            .join("exports")
+            .join(format!("bundle_{}", Utc::now().format("%Y%m%d_%H%M%S")));
+        ensure_private_dir(&dir).map_err(|e| format!("Could not create export folder: {e}"))?;
+
+        let mut index = format!(
+            "# ClipMind Bundle Export\n\n{} items • {}\n\n---\n\n",
+            items.len(),
+            chrono::Local::now().format("%Y-%m-%d %I:%M %p")
+        );
+        for (i, item) in items.iter().enumerate() {
+            let n = i + 1;
+            match item.kind {
+                ClipKind::Image => {
+                    let src = self.images.image_path(&item.content_hash);
+                    let fname = format!("{n:03}_image.png");
+                    if src.exists() {
+                        let _ = fs::copy(&src, dir.join(&fname));
+                    }
+                    index.push_str(&format!("## {n}. Image (`{fname}`)\n"));
+                    if let Some(u) = item.source_url.as_deref() {
+                        index.push_str(&format!("- Source: {u}\n"));
+                    }
+                    if let Some(ocr) = item.ocr_text.as_deref().filter(|s| !s.trim().is_empty()) {
+                        index.push_str(&format!("\n> {ocr}\n"));
+                    }
+                    index.push('\n');
+                }
+                ClipKind::Text => {
+                    let fname = format!("{n:03}_text.txt");
+                    let body = item.text_content.as_deref().unwrap_or("");
+                    let _ = fs::write(dir.join(&fname), body);
+                    index.push_str(&format!("## {n}. Text (`{fname}`)\n\n{body}\n\n"));
+                }
+            }
+        }
+        fs::write(dir.join("index.md"), index)
+            .map_err(|e| format!("Could not write bundle index.md: {e}"))?;
+        Ok(dir)
     }
 
     pub fn get_item_by_id(&self, id: i64) -> Option<ClipItem> {
@@ -88,13 +422,15 @@ impl HistoryManager {
     }
 
     pub fn stats(&self) -> StorageStats {
-        let (text_items, image_items, pinned_items, ocr_indexed_images) =
-            self.db.count_stats().unwrap_or((0, 0, 0, 0));
+        let (text_items, image_items, pinned_items, ocr_indexed_images, file_items, link_items) =
+            self.db.count_stats().unwrap_or((0, 0, 0, 0, 0, 0));
         StorageStats {
             total_items: text_items + image_items,
             pinned_items,
             text_items,
             image_items,
+            file_items,
+            link_items,
             ocr_indexed_images,
             image_bytes_on_disk: self.images.total_disk_bytes(),
         }
@@ -139,6 +475,13 @@ impl HistoryManager {
         source: &SourceContext,
         max_items: usize,
     ) -> Result<(i64, PathBuf), String> {
+        // Respect app-level exclusion rules *before* persisting screenshots to disk or SQLite.
+        if let Some(app_name) = source.app_name.as_deref() {
+            if self.db.is_app_excluded(app_name, source.bundle_id.as_deref()) {
+                return Err(format!("Skipped screenshot from excluded app: {app_name}"));
+            }
+        }
+
         let now = Utc::now().timestamp();
         let file_str = file_path.to_string_lossy().to_string();
         let _ = self.db.record_screenshot_source(
@@ -302,6 +645,16 @@ impl HistoryManager {
         if self.pending_change_count != Some(current) {
             self.pending_change_count = Some(current);
             self.pending_retries = 0;
+        }
+
+        // Check app-level exclusion rules *before* reading/persisting clipboard content!
+        if let Some((app_name, bundle_id)) = crate::macos::frontmost_app_identity() {
+            if self.db.is_app_excluded(&app_name, bundle_id.as_deref()) {
+                self.last_change_count = current;
+                self.pending_change_count = None;
+                self.pending_retries = 0;
+                return PollResult::SkippedExcludedApp(app_name);
+            }
         }
 
         let content = match clipboard.read() {

@@ -115,6 +115,89 @@ impl ClipItem {
             ClipKind::Image => format_bytes(self.byte_size),
         }
     }
+
+    pub fn is_file_entry(&self) -> bool {
+        self.source_file_path
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty())
+            || self
+                .source_url
+                .as_deref()
+                .is_some_and(|u| u.starts_with("file://"))
+    }
+
+    pub fn is_link_entry(&self) -> bool {
+        if self
+            .source_url
+            .as_deref()
+            .is_some_and(|u| u.starts_with("http://") || u.starts_with("https://"))
+        {
+            return true;
+        }
+        if self.kind == ClipKind::Text {
+            if let Some(txt) = self.text_content.as_deref() {
+                return crate::classifier::classify_text(txt).tag
+                    == Some(crate::classifier::AutoTag::Url);
+            }
+        }
+        false
+    }
+
+    pub fn file_display_name(&self) -> Option<String> {
+        if let Some(path) = self.source_file_path.as_deref() {
+            if !path.trim().is_empty() {
+                return std::path::Path::new(path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .or_else(|| Some(path.to_string()));
+            }
+        }
+        if let Some(url) = self.source_url.as_deref() {
+            if let Some(rest) = url.strip_prefix("file://") {
+                let trimmed = rest.trim_end_matches('/');
+                if let Some(name) = trimmed.rsplit('/').next() {
+                    if !name.is_empty() {
+                        return Some(name.replace("%20", " "));
+                    }
+                }
+                return Some(rest.to_string());
+            }
+        }
+        None
+    }
+
+    pub fn link_domain(&self) -> Option<String> {
+        let candidate = if self.kind == ClipKind::Text {
+            self.text_content
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| t.starts_with("http://") || t.starts_with("https://"))
+                .or(self.source_url.as_deref())
+        } else {
+            self.source_url.as_deref()
+        }?;
+        let without_scheme = candidate
+            .strip_prefix("https://")
+            .or_else(|| candidate.strip_prefix("http://"))?;
+        let host = without_scheme
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or("")
+            .trim_start_matches("www.");
+        if host.is_empty() {
+            None
+        } else {
+            Some(host.to_string())
+        }
+    }
+
+    pub fn is_sensitive(&self) -> bool {
+        self.kind == ClipKind::Text
+            && self
+                .text_content
+                .as_deref()
+                .is_some_and(|t| crate::classifier::classify_text(t).secret.is_some())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -205,6 +288,84 @@ impl AiProvider {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetentionPeriod {
+    Forever,
+    Days1,
+    Days7,
+    Days30,
+    Days90,
+}
+
+impl RetentionPeriod {
+    pub const ALL: [RetentionPeriod; 5] = [
+        RetentionPeriod::Forever,
+        RetentionPeriod::Days1,
+        RetentionPeriod::Days7,
+        RetentionPeriod::Days30,
+        RetentionPeriod::Days90,
+    ];
+
+    pub fn as_db(self) -> &'static str {
+        match self {
+            RetentionPeriod::Forever => "forever",
+            RetentionPeriod::Days1 => "1d",
+            RetentionPeriod::Days7 => "7d",
+            RetentionPeriod::Days30 => "30d",
+            RetentionPeriod::Days90 => "90d",
+        }
+    }
+
+    pub fn from_db(v: &str) -> Self {
+        match v {
+            "1d" => RetentionPeriod::Days1,
+            "7d" => RetentionPeriod::Days7,
+            "30d" => RetentionPeriod::Days30,
+            "90d" => RetentionPeriod::Days90,
+            _ => RetentionPeriod::Forever,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RetentionPeriod::Forever => "Forever",
+            RetentionPeriod::Days1 => "1 day",
+            RetentionPeriod::Days7 => "7 days",
+            RetentionPeriod::Days30 => "30 days",
+            RetentionPeriod::Days90 => "90 days",
+        }
+    }
+
+    pub fn max_age_secs(self) -> Option<i64> {
+        match self {
+            RetentionPeriod::Forever => None,
+            RetentionPeriod::Days1 => Some(86_400),
+            RetentionPeriod::Days7 => Some(7 * 86_400),
+            RetentionPeriod::Days30 => Some(30 * 86_400),
+            RetentionPeriod::Days90 => Some(90 * 86_400),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetentionPolicy {
+    pub unpinned: RetentionPeriod,
+    pub text: RetentionPeriod,
+    pub images: RetentionPeriod,
+    pub sensitive: RetentionPeriod,
+}
+
+impl Default for RetentionPolicy {
+    fn default() -> Self {
+        Self {
+            unpinned: RetentionPeriod::Forever,
+            text: RetentionPeriod::Forever,
+            images: RetentionPeriod::Forever,
+            sensitive: RetentionPeriod::Forever,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AppSettings {
     pub monitoring_paused: bool,
@@ -221,6 +382,8 @@ pub struct AppSettings {
     pub ai_provider: AiProvider,
     pub ai_model: String,
     pub ai_base_url: String,
+    /// Configurable automatic retention rules (pinned items are always protected).
+    pub retention: RetentionPolicy,
 }
 
 impl Default for AppSettings {
@@ -236,6 +399,7 @@ impl Default for AppSettings {
             ai_provider: AiProvider::Off,
             ai_model: String::new(),
             ai_base_url: String::new(),
+            retention: RetentionPolicy::default(),
         }
     }
 }
@@ -478,14 +642,135 @@ pub fn label_to_code(label: &str) -> Option<Code> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HistoryFilter {
     All,
-    Pinned,
     Text,
     Images,
+    Files,
+    Links,
+    Pinned,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DateFilter {
+    All,
+    Today,
+    Yesterday,
+    Last7Days,
+    Last30Days,
+}
+
+impl DateFilter {
+    pub const ALL: [DateFilter; 5] = [
+        DateFilter::All,
+        DateFilter::Today,
+        DateFilter::Yesterday,
+        DateFilter::Last7Days,
+        DateFilter::Last30Days,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DateFilter::All => "Any Date",
+            DateFilter::Today => "Today",
+            DateFilter::Yesterday => "Yesterday",
+            DateFilter::Last7Days => "7 Days",
+            DateFilter::Last30Days => "30 Days",
+        }
+    }
+
+    /// Returns `(start_ts_inclusive, end_ts_exclusive)` in Unix seconds (local timezone).
+    pub fn bounds(self) -> (Option<i64>, Option<i64>) {
+        let now = Local::now();
+        let today_start = now
+            .date_naive()
+            .and_hms_opt(0, 0, 0)
+            .and_then(|dt| Local.from_local_datetime(&dt).single())
+            .map(|dt| dt.timestamp());
+        match self {
+            DateFilter::All => (None, None),
+            DateFilter::Today => (today_start, None),
+            DateFilter::Yesterday => (
+                today_start.map(|t| t - 86_400),
+                today_start,
+            ),
+            DateFilter::Last7Days => (Some(now.timestamp() - 7 * 86_400), None),
+            DateFilter::Last30Days => (Some(now.timestamp() - 30 * 86_400), None),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SearchFilters {
+    pub filter: HistoryFilter,
+    pub date: DateFilter,
+    pub app: Option<String>,
+    pub collection_id: Option<i64>,
+    pub exact_day: Option<chrono::NaiveDate>,
+}
+
+impl Default for HistoryFilter {
+    fn default() -> Self {
+        HistoryFilter::All
+    }
+}
+
+impl Default for DateFilter {
+    fn default() -> Self {
+        DateFilter::All
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchHit {
+    pub item: ClipItem,
+    pub snippet: Option<String>,
+    #[allow(dead_code)]
+    pub rank: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Collection {
+    pub id: i64,
+    pub name: String,
+    pub item_count: usize,
+    #[allow(dead_code)]
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ItemGroup {
+    pub id: i64,
+    pub name: String,
+    pub item_ids: Vec<i64>,
+    #[allow(dead_code)]
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExcludedApp {
+    pub id: i64,
+    pub pattern: String,
+    pub display_name: String,
+    #[allow(dead_code)]
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct Note {
+    pub id: i64,
+    pub title: String,
+    pub body_markdown: String,
+    #[allow(dead_code)]
+    pub created_at: i64,
+    #[allow(dead_code)]
+    pub updated_at: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiTab {
     History,
+    Collections,
+    Timeline,
+    Notes,
     Settings,
 }
 
@@ -495,6 +780,8 @@ pub struct StorageStats {
     pub pinned_items: usize,
     pub text_items: usize,
     pub image_items: usize,
+    pub file_items: usize,
+    pub link_items: usize,
     pub ocr_indexed_images: usize,
     pub image_bytes_on_disk: u64,
 }

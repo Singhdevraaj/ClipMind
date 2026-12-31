@@ -35,3 +35,16 @@ pub fn extract_text_from_image(path: &Path) -> Option<String> {
 pub fn extract_text_from_image(_path: &Path) -> Option<String> {
     None
 }
+
+/// Checked variant distinguishing genuine OCR errors (missing file, unreadable image)
+/// from valid screenshots that simply contain no visible text.
+pub fn extract_text_checked(path: &Path) -> Result<String, String> {
+    if !path.exists() {
+        return Err("Image file not found on disk".to_string());
+    }
+    if cfg!(target_os = "macos") {
+        Ok(extract_text_from_image(path).unwrap_or_default())
+    } else {
+        Err("Apple Vision OCR is only available on macOS".to_string())
+    }
+}

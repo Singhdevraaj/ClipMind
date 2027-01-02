@@ -190,7 +190,13 @@ pub fn find_duplicate_screenshot_groups(items: &[ClipItem]) -> Vec<Vec<ClipItem>
 
 /// Generates a clean Markdown note from one or more selected clipboard items,
 /// preserving original URLs, source apps, capture dates, and screenshot references.
-pub fn build_note_markdown(title: &str, items: &[ClipItem], user_notes: &str) -> String {
+/// Redacts detected secrets by default unless `include_secrets` is explicitly `true`.
+pub fn build_note_markdown(
+    title: &str,
+    items: &[ClipItem],
+    user_notes: &str,
+    include_secrets: bool,
+) -> String {
     let heading = if title.trim().is_empty() {
         "ClipMind Note"
     } else {
@@ -224,8 +230,13 @@ pub fn build_note_markdown(title: &str, items: &[ClipItem], user_notes: &str) ->
         }
         match item.kind {
             ClipKind::Text => {
-                let text = item.text_content.as_deref().unwrap_or("");
-                if !text.is_empty() {
+                let raw = item.text_content.as_deref().unwrap_or("");
+                if !raw.is_empty() {
+                    let text = if include_secrets {
+                        raw.to_string()
+                    } else {
+                        classifier::redact_if_secret(raw).unwrap_or_else(|| raw.to_string())
+                    };
                     out.push_str(&format!("\n{text}\n\n"));
                 }
             }
@@ -236,7 +247,12 @@ pub fn build_note_markdown(title: &str, items: &[ClipItem], user_notes: &str) ->
                 };
                 out.push_str(&format!("- **Image Ref:** `{}.png` ({dims})\n", item.content_hash));
                 if let Some(ocr) = item.ocr_text.as_deref().filter(|s| !s.trim().is_empty()) {
-                    out.push_str(&format!("\n> OCR Text:\n> {}\n\n", ocr.replace('\n', "\n> ")));
+                    let ocr_body = if include_secrets {
+                        ocr.to_string()
+                    } else {
+                        classifier::redact_if_secret(ocr).unwrap_or_else(|| ocr.to_string())
+                    };
+                    out.push_str(&format!("\n> OCR Text:\n> {}\n\n", ocr_body.replace('\n', "\n> ")));
                 } else {
                     out.push('\n');
                 }
@@ -320,7 +336,7 @@ mod tests {
     #[test]
     fn generates_markdown_and_plain_text_note() {
         let shot = mk_shot(1, "abc", "Stack trace line 1", "Terminal", Some("https://example.com"));
-        let md = build_note_markdown("Bug Notes", &[shot], "Look into this tomorrow.");
+        let md = build_note_markdown("Bug Notes", &[shot], "Look into this tomorrow.", false);
         assert!(md.contains("# Bug Notes"));
         assert!(md.contains("https://example.com"));
         assert!(md.contains("abc.png"));
@@ -328,5 +344,28 @@ mod tests {
         let txt = markdown_to_plain_text(&md);
         assert!(!txt.starts_with("# "));
         assert!(txt.contains("Bug Notes"));
+
+        let secret = "sk-proj-1234567890abcdefghijklmnop";
+        let secret_item = ClipItem {
+            id: 2,
+            kind: ClipKind::Text,
+            text_content: Some(secret.to_string()),
+            ocr_text: None,
+            source_app: None,
+            source_url: None,
+            source_title: None,
+            source_file_path: None,
+            content_hash: "sec".to_string(),
+            image_width: None,
+            image_height: None,
+            byte_size: secret.len(),
+            created_at: 1700000000,
+            pinned: false,
+        };
+        let redacted = build_note_markdown("Keys", &[secret_item.clone()], "", false);
+        assert!(!redacted.contains(secret));
+        assert!(redacted.contains("[REDACTED API KEY]"));
+        let included = build_note_markdown("Keys", &[secret_item], "", true);
+        assert!(included.contains(secret));
     }
 }

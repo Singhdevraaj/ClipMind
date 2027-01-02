@@ -244,6 +244,17 @@ impl Database {
         let Some((text, ocr, app, url, title, file_path)) = row else {
             return Ok(());
         };
+        // Never duplicate detected secrets into the full-text search index.
+        let indexed_text = if crate::classifier::classify_text(&text).secret.is_some() {
+            ""
+        } else {
+            text.as_str()
+        };
+        let indexed_ocr = if crate::classifier::classify_text(&ocr).secret.is_some() {
+            ""
+        } else {
+            ocr.as_str()
+        };
         let collection_names: String = self
             .conn
             .prepare_cached(
@@ -258,7 +269,7 @@ impl Database {
         self.conn.execute(
             "INSERT INTO items_fts (item_id, text_content, ocr_text, source_app, source_url, source_title, source_file_path, collection_names)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![id, text, ocr, app, url, title, file_path, collection_names],
+            params![id, indexed_text, indexed_ocr, app, url, title, file_path, collection_names],
         )?;
         Ok(())
     }
@@ -1096,7 +1107,11 @@ impl Database {
         Ok(rows.filter_map(Result::ok).collect())
     }
 
-    pub fn export_collection_markdown(&self, collection_id: i64) -> rusqlite::Result<Option<String>> {
+    pub fn export_collection_markdown(
+        &self,
+        collection_id: i64,
+        include_secrets: bool,
+    ) -> rusqlite::Result<Option<String>> {
         let name: Option<String> = self
             .conn
             .query_row(
@@ -1129,13 +1144,25 @@ impl Database {
             }
             match item.kind {
                 ClipKind::Text => {
-                    let body = item.text_content.as_deref().unwrap_or("");
+                    let raw = item.text_content.as_deref().unwrap_or("");
+                    let body = if include_secrets {
+                        raw.to_string()
+                    } else {
+                        crate::classifier::redact_if_secret(raw)
+                            .unwrap_or_else(|| raw.to_string())
+                    };
                     out.push_str(&format!("\n{body}\n\n"));
                 }
                 ClipKind::Image => {
                     out.push_str(&format!("\n- **Image:** {}\n", item.preview_title()));
                     if let Some(ocr) = item.ocr_text.as_deref().filter(|s| !s.trim().is_empty()) {
-                        out.push_str(&format!("\n> OCR:\n> {}\n\n", ocr.replace('\n', "\n> ")));
+                        let ocr_body = if include_secrets {
+                            ocr.to_string()
+                        } else {
+                            crate::classifier::redact_if_secret(ocr)
+                                .unwrap_or_else(|| ocr.to_string())
+                        };
+                        out.push_str(&format!("\n> OCR:\n> {}\n\n", ocr_body.replace('\n', "\n> ")));
                     } else {
                         out.push('\n');
                     }
@@ -1812,7 +1839,7 @@ mod tests {
         assert_eq!(by_app.len(), 1);
         assert_eq!(by_app[0].item.id, id2);
 
-        let md = db.export_collection_markdown(dev_id).unwrap().unwrap();
+        let md = db.export_collection_markdown(dev_id, false).unwrap().unwrap();
         assert!(md.contains("# Development"));
         assert!(md.contains("MongoDB connection timeout"));
 
@@ -1962,6 +1989,34 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM items_fts WHERE item_id = ?1", params![id2], |r| r.get(0))
             .unwrap();
         assert_eq!(fts_beta, 0);
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn secrets_omitted_from_fts_and_redacted_in_export_by_default() {
+        let (db, path) = temp_db("secret_fts_export");
+        let secret = "sk-proj-9876543210abcdefghijklmnop";
+        let id = db.insert_text(secret, "h_sec_fts", 100).unwrap();
+        let fts_text: String = db
+            .conn
+            .query_row(
+                "SELECT text_content FROM items_fts WHERE item_id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(fts_text.is_empty(), "secret must not be stored in items_fts");
+
+        let cid = db.create_collection("Keys", 100).unwrap();
+        db.add_item_to_collection(cid, id, 100).unwrap();
+
+        let redacted = db.export_collection_markdown(cid, false).unwrap().unwrap();
+        assert!(!redacted.contains(secret));
+        assert!(redacted.contains("[REDACTED API KEY]"));
+
+        let raw = db.export_collection_markdown(cid, true).unwrap().unwrap();
+        assert!(raw.contains(secret));
 
         let _ = std::fs::remove_file(path);
     }

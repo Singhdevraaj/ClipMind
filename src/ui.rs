@@ -369,6 +369,8 @@ pub struct ClipMindApp {
     backup_busy: bool,
     backup_results: Arc<Mutex<Vec<BackupTaskResult>>>,
     pending_restore: Option<VerifiedRestore>,
+    include_secrets_export: bool,
+    include_secrets_ai: bool,
     tab: UiTab,
     search: String,
     thumb_cache: HashMap<String, TextureHandle>,
@@ -651,6 +653,8 @@ impl ClipMindApp {
             backup_busy: false,
             backup_results,
             pending_restore: None,
+            include_secrets_export: false,
+            include_secrets_ai: false,
             tab: UiTab::History,
             search: String::new(),
             thumb_cache: HashMap::new(),
@@ -2603,6 +2607,9 @@ impl ClipMindApp {
                                 });
                             }
 
+                            ui.checkbox(&mut self.include_secrets_export, "Secrets")
+                                .on_hover_text("Include detected secrets in this export/note (off by default)");
+
                             if ui
                                 .add(
                                     egui::Button::new(
@@ -2668,14 +2675,23 @@ impl ClipMindApp {
                 self.reload_items();
                 self.set_toast(format!("Added {n} item(s) to board"));
             } else if do_export_bundle {
-                match self.history.export_bundle_to_folder(&self.selected_order) {
+                let include = std::mem::take(&mut self.include_secrets_export);
+                match self
+                    .history
+                    .export_bundle_to_folder(&self.selected_order, include)
+                {
                     Ok(dir) => {
                         macos::reveal_folder(&dir);
-                        self.set_toast("Exported bundle folder with index.md");
+                        self.set_toast(if include {
+                            "Exported bundle folder (with secrets)"
+                        } else {
+                            "Exported bundle folder (secrets redacted)"
+                        });
                     }
                     Err(err) => self.set_toast(err),
                 }
             } else if do_create_note {
+                let include = std::mem::take(&mut self.include_secrets_export);
                 let mut selected_items = Vec::new();
                 for &id in &self.selected_order {
                     if let Some(it) = self.history.get_item_by_id(id) {
@@ -2686,7 +2702,12 @@ impl ClipMindApp {
                     "Notes — {}",
                     chrono::Local::now().format("%b %d, %I:%M %p")
                 );
-                let md = screenshot_intel::build_note_markdown(&default_title, &selected_items, "");
+                let md = screenshot_intel::build_note_markdown(
+                    &default_title,
+                    &selected_items,
+                    "",
+                    include,
+                );
                 self.editing_note_id = None;
                 self.note_title_buf = default_title;
                 self.note_body_buf = md;
@@ -4349,6 +4370,10 @@ impl ClipMindApp {
                                             pending_save_note = true;
                                         }
                                     }
+                                    if active_custom_col.is_some() || !board_items.is_empty() {
+                                        ui.checkbox(&mut self.include_secrets_export, "Secrets")
+                                            .on_hover_text("Include detected secrets in this export/note (off by default)");
+                                    }
                                     if let Some(ref col) = active_custom_col {
                                         if ui.add(secondary_button("Export .md", p)).clicked() {
                                             pending_export_md = Some(col.id);
@@ -4840,15 +4865,24 @@ impl ClipMindApp {
                 Err(err) => self.set_toast(err),
             }
         } else if pending_save_note {
-            let md = screenshot_intel::build_note_markdown(&board_title, &board_items, "");
+            let include = std::mem::take(&mut self.include_secrets_export);
+            let md = screenshot_intel::build_note_markdown(&board_title, &board_items, "", include);
             self.editing_note_id = None;
             self.note_title_buf = board_title;
             self.note_body_buf = md;
             self.tab = UiTab::Notes;
-            self.set_toast("Saved board as Markdown draft");
+            self.set_toast(if include {
+                "Saved board as Markdown draft (with secrets)"
+            } else {
+                "Saved board as Markdown draft (secrets redacted)"
+            });
         } else if let Some(cid) = pending_export_md {
+            let include = std::mem::take(&mut self.include_secrets_export);
             if let Some(col) = self.collections.iter().find(|c| c.id == cid) {
-                match self.history.export_collection_to_file(cid, &col.name) {
+                match self
+                    .history
+                    .export_collection_to_file(cid, &col.name, include)
+                {
                     Ok(path) => {
                         if let Some(parent) = path.parent() {
                             macos::reveal_folder(parent);
@@ -5455,8 +5489,10 @@ impl ClipMindApp {
                                                 sel.push(it);
                                             }
                                         }
-                                        let snippet =
-                                            screenshot_intel::build_note_markdown("", &sel, "");
+                                        let include = std::mem::take(&mut self.include_secrets_export);
+                                        let snippet = screenshot_intel::build_note_markdown(
+                                            "", &sel, "", include,
+                                        );
                                         if !self.note_body_buf.is_empty() {
                                             self.note_body_buf.push('\n');
                                         }

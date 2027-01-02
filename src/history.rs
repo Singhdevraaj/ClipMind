@@ -186,10 +186,15 @@ impl HistoryManager {
         self.db.list_dismissed_suggestions().unwrap_or_default()
     }
 
-    pub fn export_collection_to_file(&self, collection_id: i64, name: &str) -> Result<PathBuf, String> {
+    pub fn export_collection_to_file(
+        &self,
+        collection_id: i64,
+        name: &str,
+        include_secrets: bool,
+    ) -> Result<PathBuf, String> {
         let md = self
             .db
-            .export_collection_markdown(collection_id)
+            .export_collection_markdown(collection_id, include_secrets)
             .map_err(|e| format!("Export failed: {e}"))?
             .ok_or_else(|| "Collection not found".to_string())?;
         let exports_dir = self.data_dir.join("exports");
@@ -368,7 +373,12 @@ impl HistoryManager {
     }
 
     /// Exports multiple selected items into a timestamped folder with ordered files + `index.md`.
-    pub fn export_bundle_to_folder(&self, ordered_ids: &[i64]) -> Result<PathBuf, String> {
+    /// Redacts detected secrets by default unless `include_secrets` is explicitly `true`.
+    pub fn export_bundle_to_folder(
+        &self,
+        ordered_ids: &[i64],
+        include_secrets: bool,
+    ) -> Result<PathBuf, String> {
         let mut items = Vec::with_capacity(ordered_ids.len());
         for &id in ordered_ids {
             if let Some(it) = self.get_item_by_id(id) {
@@ -403,14 +413,24 @@ impl HistoryManager {
                         index.push_str(&format!("- Source: {u}\n"));
                     }
                     if let Some(ocr) = item.ocr_text.as_deref().filter(|s| !s.trim().is_empty()) {
-                        index.push_str(&format!("\n> {ocr}\n"));
+                        let ocr_body = if include_secrets {
+                            ocr.to_string()
+                        } else {
+                            classifier::redact_if_secret(ocr).unwrap_or_else(|| ocr.to_string())
+                        };
+                        index.push_str(&format!("\n> {ocr_body}\n"));
                     }
                     index.push('\n');
                 }
                 ClipKind::Text => {
                     let fname = format!("{n:03}_text.txt");
-                    let body = item.text_content.as_deref().unwrap_or("");
-                    let _ = fs::write(dir.join(&fname), body);
+                    let raw = item.text_content.as_deref().unwrap_or("");
+                    let body = if include_secrets {
+                        raw.to_string()
+                    } else {
+                        classifier::redact_if_secret(raw).unwrap_or_else(|| raw.to_string())
+                    };
+                    let _ = fs::write(dir.join(&fname), &body);
                     index.push_str(&format!("## {n}. Text (`{fname}`)\n\n{body}\n\n"));
                 }
             }

@@ -96,6 +96,14 @@ pub fn mask_secret(text: &str) -> String {
     format!("{prefix}{dots}{suffix}")
 }
 
+/// Replaces content with a safe placeholder when a secret is detected,
+/// returning `None` if no secret was found.
+pub fn redact_if_secret(text: &str) -> Option<String> {
+    classify_text(text)
+        .secret
+        .map(|kind| format!("[REDACTED {}]", kind.label()))
+}
+
 const MAX_SECRET_SCAN_BYTES: usize = 32 * 1024;
 const MAX_CODE_SCAN_BYTES: usize = 16 * 1024;
 const MAX_JSON_SCAN_BYTES: usize = 4 * 1024;

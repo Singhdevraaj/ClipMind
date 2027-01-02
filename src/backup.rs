@@ -123,7 +123,7 @@ pub fn create_encrypted_backup(
     let tag = compute_mac(&mac_key, BACKUP_MAGIC, &salt, &ciphertext);
 
     if let Some(parent) = dest_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("Failed to create backup folder: {e}"))?;
+        ensure_private_dir(parent).map_err(|e| format!("Failed to create backup folder: {e}"))?;
     }
     let tmp_dest = dest_path.with_extension("cmbackup.tmp");
     {
@@ -253,33 +253,73 @@ pub fn verify_and_stage_restore(
     })
 }
 
-/// Applies a verified restore staging folder onto the live ClipMind data directory,
-/// saving a `.pre-restore` backup of the previous database first.
-pub fn apply_staged_restore(staging_dir: &Path, data_dir: &Path) -> Result<(), String> {
+/// Stages a verified restore to `clipmind.db.pending-restore` (and `images.pending-restore/`)
+/// so the live open SQLite WAL database is NEVER overwritten while running.
+/// `apply_pending_restore_if_present()` swaps it atomically on the next app launch.
+pub fn stage_pending_restore(staging_dir: &Path, data_dir: &Path) -> Result<(), String> {
     let staged_db = staging_dir.join("clipmind.db");
-    let live_db = data_dir.join("clipmind.db");
-    let safety_db = data_dir.join("clipmind.db.pre-restore");
-
-    if live_db.exists() {
-        let _ = fs::copy(&live_db, &safety_db);
+    if !staged_db.exists() {
+        return Err("Staged backup database missing".to_string());
     }
-    // Remove stale WAL/SHM before replacing DB file.
-    let _ = fs::remove_file(data_dir.join("clipmind.db-wal"));
-    let _ = fs::remove_file(data_dir.join("clipmind.db-shm"));
-
-    fs::copy(&staged_db, &live_db)
-        .map_err(|e| format!("Failed restoring database (previous DB kept at clipmind.db.pre-restore): {e}"))?;
+    let tmp_pending = data_dir.join("clipmind.db.pending-restore.tmp");
+    let final_pending = data_dir.join("clipmind.db.pending-restore");
+    fs::copy(&staged_db, &tmp_pending)
+        .map_err(|e| format!("Failed staging pending restore DB: {e}"))?;
+    fs::rename(&tmp_pending, &final_pending).map_err(|e| {
+        let _ = fs::remove_file(&tmp_pending);
+        format!("Failed finalizing pending restore DB: {e}")
+    })?;
 
     let staged_images = staging_dir.join("images");
     if staged_images.is_dir() {
-        let live_images = data_dir.join("images");
-        ensure_private_dir(&live_images).map_err(|e| format!("Failed preparing images dir: {e}"))?;
-        copy_dir_recursive(&staged_images, &live_images)?;
+        let pending_images = data_dir.join("images.pending-restore");
+        let _ = fs::remove_dir_all(&pending_images);
+        ensure_private_dir(&pending_images)
+            .map_err(|e| format!("Failed preparing pending images dir: {e}"))?;
+        copy_dir_recursive(&staged_images, &pending_images)?;
     }
 
     if let Some(parent) = staging_dir.parent() {
         let _ = fs::remove_dir_all(parent);
     }
+    Ok(())
+}
+
+/// Applies a pending restore staged by `stage_pending_restore()` BEFORE opening SQLite.
+/// Always preserves the previous database as `clipmind.db.pre-restore`.
+pub fn apply_pending_restore_if_present(data_dir: &Path) -> Result<bool, String> {
+    let pending_db = data_dir.join("clipmind.db.pending-restore");
+    if !pending_db.exists() {
+        return Ok(false);
+    }
+
+    let live_db = data_dir.join("clipmind.db");
+    let safety_db = data_dir.join("clipmind.db.pre-restore");
+    if live_db.exists() {
+        let _ = fs::copy(&live_db, &safety_db);
+    }
+    let _ = fs::remove_file(data_dir.join("clipmind.db-wal"));
+    let _ = fs::remove_file(data_dir.join("clipmind.db-shm"));
+
+    fs::rename(&pending_db, &live_db).map_err(|e| {
+        format!("Failed applying pending restore (previous DB kept at clipmind.db.pre-restore): {e}")
+    })?;
+
+    let pending_images = data_dir.join("images.pending-restore");
+    if pending_images.is_dir() {
+        let live_images = data_dir.join("images");
+        ensure_private_dir(&live_images).map_err(|e| format!("Failed preparing images dir: {e}"))?;
+        copy_dir_recursive(&pending_images, &live_images)?;
+        let _ = fs::remove_dir_all(&pending_images);
+    }
+    Ok(true)
+}
+
+/// Applies a verified restore directly onto a closed target data directory (used by tests).
+#[cfg(test)]
+pub fn apply_staged_restore(staging_dir: &Path, data_dir: &Path) -> Result<(), String> {
+    stage_pending_restore(staging_dir, data_dir)?;
+    let _ = apply_pending_restore_if_present(data_dir)?;
     Ok(())
 }
 

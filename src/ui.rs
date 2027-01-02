@@ -6338,7 +6338,7 @@ impl ClipMindApp {
                                             )
                                             .clicked()
                                         {
-                                            match backup::apply_staged_restore(
+                                            match backup::stage_pending_restore(
                                                 &verified.staging_dir,
                                                 self.history.data_dir(),
                                             ) {
@@ -6346,7 +6346,7 @@ impl ClipMindApp {
                                                     self.pending_restore = None;
                                                     self.backup_status = Some((
                                                         true,
-                                                        "Restore complete! Restart ClipMind to load restored history (previous DB saved as clipmind.db.pre-restore).".to_string(),
+                                                        "Restore staged safely! Quit & reopen ClipMind to apply it (current DB will be saved as clipmind.db.pre-restore).".to_string(),
                                                     ));
                                                 }
                                                 Err(err) => {

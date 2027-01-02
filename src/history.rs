@@ -53,6 +53,8 @@ impl HistoryManager {
     pub fn open_at(data_dir: PathBuf) -> Result<Self, String> {
         ensure_private_dir(&data_dir)
             .map_err(|e| format!("Failed to create ClipMind data directory: {e}"))?;
+        // Apply any verified backup restore staged from the previous session BEFORE opening SQLite.
+        let _ = crate::backup::apply_pending_restore_if_present(&data_dir);
         let db = Database::open(&data_dir.join("clipmind.db"))
             .map_err(|e| format!("Failed to open SQLite database: {e}"))?;
         let images = ImageStore::new(&data_dir)

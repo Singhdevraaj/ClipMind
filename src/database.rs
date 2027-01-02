@@ -547,24 +547,42 @@ impl Database {
                 COALESCE(SUM(CASE WHEN kind = 'image' THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN pinned = 1 THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN kind = 'image' AND ocr_text IS NOT NULL AND ocr_text != '' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN (source_file_path IS NOT NULL AND source_file_path != '') OR source_url LIKE 'file://%' THEN 1 ELSE 0 END), 0)
+                COALESCE(SUM(CASE WHEN (source_file_path IS NOT NULL AND source_file_path != '') OR source_url LIKE 'file://%' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN source_url LIKE 'http://%' OR source_url LIKE 'https://%' THEN 1 ELSE 0 END), 0)
              FROM items",
         )?;
-        let (text, img, pinned, ocr, files) = stmt.query_row([], |r| {
+        let (text, img, pinned, ocr, files, mut link_items) = stmt.query_row([], |r| {
             let text: i64 = r.get(0)?;
             let img: i64 = r.get(1)?;
             let pinned: i64 = r.get(2)?;
             let ocr: i64 = r.get(3)?;
             let files: i64 = r.get(4)?;
+            let src_links: i64 = r.get(5)?;
             Ok((
                 text.max(0) as usize,
                 img.max(0) as usize,
                 pinned.max(0) as usize,
                 ocr.max(0) as usize,
                 files.max(0) as usize,
+                src_links.max(0) as usize,
             ))
         })?;
-        let link_items = self.list_items(HistoryFilter::Links, "")?.len();
+        // Only inspect the small candidate set of plain-text URLs lacking `source_url`
+        // (avoids hydrating all text/image rows on every UI reload).
+        let mut url_stmt = self.conn.prepare_cached(
+            "SELECT text_content FROM items
+             WHERE kind = 'text'
+               AND (source_url IS NULL OR (source_url NOT LIKE 'http://%' AND source_url NOT LIKE 'https://%'))
+               AND (TRIM(text_content) LIKE 'http://%' OR TRIM(text_content) LIKE 'https://%')",
+        )?;
+        let url_rows = url_stmt.query_map([], |r| r.get::<_, String>(0))?;
+        for txt in url_rows.flatten() {
+            if crate::classifier::classify_text(&txt).tag
+                == Some(crate::classifier::AutoTag::Url)
+            {
+                link_items += 1;
+            }
+        }
         Ok((text, img, pinned, ocr, files, link_items))
     }
 

@@ -96,14 +96,31 @@ pub fn mask_secret(text: &str) -> String {
     format!("{prefix}{dots}{suffix}")
 }
 
+const MAX_SECRET_SCAN_BYTES: usize = 32 * 1024;
+const MAX_CODE_SCAN_BYTES: usize = 16 * 1024;
+const MAX_JSON_SCAN_BYTES: usize = 4 * 1024;
+
+fn prefix_at_char_boundary(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 fn detect_secret(text: &str) -> Option<SecretKind> {
+    let scan = prefix_at_char_boundary(text, MAX_SECRET_SCAN_BYTES);
+
     // Private PEM keys
-    if text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----") {
+    if scan.contains("-----BEGIN ") && scan.contains("PRIVATE KEY-----") {
         return Some(SecretKind::PrivateKey);
     }
 
     // Well-known API key prefixes (checked token-by-token so copied env snippets also match)
-    for token in text.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '=' | ',' | ';' | ')' | '(')) {
+    for token in scan.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '=' | ',' | ';' | ')' | '(')) {
         if token.len() >= 20 {
             if token.starts_with("sk-proj-")
                 || token.starts_with("sk-ant-")
@@ -153,10 +170,9 @@ fn detect_secret(text: &str) -> Option<SecretKind> {
         }
     }
 
-    // Key=value credential assignment lines (e.g. OPENAI_API_KEY=..., DB_PASSWORD=...)
-    let lower = text.to_ascii_lowercase();
-    for line in lower.lines().take(20) {
-        let l = line.trim();
+    // Key=value credential assignment lines (lowercase per short line, never cloning the whole string)
+    for raw_line in scan.lines().take(20) {
+        let l = prefix_at_char_boundary(raw_line.trim(), 512).to_ascii_lowercase();
         for key in ["api_key=", "apikey=", "secret_key=", "access_token=", "auth_token=", "password=", "db_password="] {
             if let Some(pos) = l.find(key) {
                 let val = l[pos + key.len()..].trim().trim_matches(|c| c == '"' || c == '\'');
@@ -233,16 +249,24 @@ fn looks_like_json(text: &str) -> bool {
     if !(starts_obj || starts_arr) {
         return false;
     }
+    let sample = prefix_at_char_boundary(text, MAX_JSON_SCAN_BYTES);
     // Lightweight structure sanity check: quotes + colon (for object) or comma/quotes (for array).
     if starts_obj {
-        text.contains('"') && text.contains(':')
+        sample.contains('"') && sample.contains(':')
     } else {
-        text.contains('"') || text.contains('{') || text.chars().skip(1).take(text.len() - 2).all(|c| c.is_ascii_digit() || c.is_whitespace() || matches!(c, ',' | '.' | '-'))
+        sample.contains('"')
+            || sample.contains('{')
+            || sample
+                .bytes()
+                .skip(1)
+                .take(sample.len().saturating_sub(2))
+                .all(|b| b.is_ascii_digit() || b.is_ascii_whitespace() || matches!(b, b',' | b'.' | b'-'))
     }
 }
 
 fn looks_like_code(text: &str) -> bool {
-    let lines = text.lines().count();
+    let sample = prefix_at_char_boundary(text, MAX_CODE_SCAN_BYTES);
+    let has_multiple_lines = sample.contains('\n');
     let indicators = [
         "fn ", "pub fn ", "impl ", "struct ", "let mut ", "println!(",
         "def ", "import ", "from ", "class ", "return ",
@@ -250,11 +274,16 @@ fn looks_like_code(text: &str) -> bool {
         "SELECT ", "INSERT ", "UPDATE ", "DELETE FROM ", "CREATE TABLE ",
         "#!/", "#include ", "package ", "func ", "<?php", "<!DOCTYPE", "<div", "</",
     ];
-    let hits = indicators.iter().filter(|kw| text.contains(**kw)).count();
-    if hits >= 2 {
-        return true;
+    let mut hits = 0usize;
+    for kw in indicators {
+        if sample.contains(kw) {
+            hits += 1;
+            if hits >= 2 {
+                return true;
+            }
+        }
     }
-    hits == 1 && (lines >= 2 || text.contains('{') || text.contains(';'))
+    hits == 1 && (has_multiple_lines || sample.contains('{') || sample.contains(';'))
 }
 
 #[cfg(test)]
@@ -310,5 +339,23 @@ mod tests {
         assert!(masked.ends_with("XYZ"));
         assert!(masked.contains('•'));
         assert!(!masked.contains("1234567890"));
+    }
+
+    #[test]
+    fn classifies_large_text_quickly_and_accurately() {
+        let big_plain = "Lorem ipsum dolor sit amet, consectetur adipiscing elit.\n".repeat(40_000);
+        let t0 = std::time::Instant::now();
+        let cls = classify_text(&big_plain);
+        let elapsed = t0.elapsed();
+        assert_eq!(cls.secret, None);
+        assert!(
+            elapsed < std::time::Duration::from_millis(15),
+            "expected large text classify < 15ms, got {:?}",
+            elapsed
+        );
+
+        let mut big_with_key = String::from("OPENAI_API_KEY=sk-proj-1234567890abcdefghijklmnop\n");
+        big_with_key.push_str(&big_plain);
+        assert_eq!(classify_text(&big_with_key).secret, Some(SecretKind::ApiKey));
     }
 }

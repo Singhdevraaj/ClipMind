@@ -16,11 +16,12 @@ use crate::ai::{self, AiAction, AiRequestConfig};
 use crate::classifier::{self, AutoTag};
 use crate::clipboard::SystemClipboard;
 use crate::history::{BundleCopyOutcome, HistoryManager, PollResult};
+use crate::image_store;
 use crate::macos;
 use crate::models::{
     format_bytes_u64, AiProvider, AppSettings, ClipItem, ClipKind, Collection, DateFilter,
     ExcludedApp, HistoryFilter, ItemGroup, Note, ParsedShortcut, RetentionPeriod, SearchFilters,
-    StorageStats, ThemeMode, UiTab, DEFAULT_SHORTCUT, MAX_ITEM_BYTES, MAX_MAX_ITEMS,
+    SearchHit, StorageStats, ThemeMode, UiTab, DEFAULT_SHORTCUT, MAX_ITEM_BYTES, MAX_MAX_ITEMS,
     MIN_MAX_ITEMS,
 };
 use crate::backup::{self, VerifiedRestore};
@@ -208,11 +209,12 @@ impl SmartBoard {
                     screenshot_intel::classify_screenshot(item) == Some(ScreenshotCategory::Error)
                 }
                 ClipKind::Text => {
-                    let t = item
-                        .text_content
-                        .as_deref()
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
+                    let raw = item.text_content.as_deref().unwrap_or("");
+                    let mut end = raw.len().min(16 * 1024);
+                    while end > 0 && !raw.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    let t = raw[..end].to_ascii_lowercase();
                     ["error:", "error[", "exception", "traceback", "panic", "failed", "timeout"]
                         .iter()
                         .any(|kw| t.contains(kw))
@@ -362,6 +364,18 @@ pub struct ClipMindApp {
     tab: UiTab,
     search: String,
     thumb_cache: HashMap<String, TextureHandle>,
+    thumb_in_flight: HashSet<String>,
+    thumb_results: Arc<Mutex<Vec<(String, u32, u32, Vec<u8>)>>>,
+    preview_img_results: Arc<Mutex<Vec<(String, Result<(u32, u32, Vec<u8>), String>)>>>,
+    all_items_cache: Vec<ClipItem>,
+    classification_cache: HashMap<i64, (String, classifier::TextClassification)>,
+    smart_board_counts: [usize; 7],
+    reload_generation: u64,
+    board_cache_key: Option<(Option<i64>, Option<SmartBoard>, String, u64)>,
+    board_cache_items: Vec<ClipItem>,
+    timeline_cache_key: Option<(String, HistoryFilter, Option<String>, Option<chrono::NaiveDate>, u64)>,
+    timeline_cache_hits: Vec<SearchHit>,
+    card_heights: HashMap<i64, f32>,
     preview: Option<PreviewState>,
     selected_order: Vec<i64>,
     step_paste_cursor: usize,
@@ -554,6 +568,21 @@ impl ClipMindApp {
             macos::bring_to_front_over_fullscreen();
         }
 
+        let thumb_results: Arc<Mutex<Vec<(String, u32, u32, Vec<u8>)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let preview_img_results: Arc<Mutex<Vec<(String, Result<(u32, u32, Vec<u8>), String>)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let mut classification_cache: HashMap<i64, (String, classifier::TextClassification)> =
+            HashMap::new();
+        for item in &items {
+            if item.kind == ClipKind::Text {
+                let cls = classifier::classify_text(item.text_content.as_deref().unwrap_or(""));
+                classification_cache.insert(item.id, (item.content_hash.clone(), cls));
+            }
+        }
+        let smart_board_counts = compute_smart_board_counts(&items);
+        let all_items_cache = items.clone();
+
         Self {
             history,
             clipboard,
@@ -613,6 +642,18 @@ impl ClipMindApp {
             tab: UiTab::History,
             search: String::new(),
             thumb_cache: HashMap::new(),
+            thumb_in_flight: HashSet::new(),
+            thumb_results,
+            preview_img_results,
+            all_items_cache,
+            classification_cache,
+            smart_board_counts,
+            reload_generation: 0,
+            board_cache_key: None,
+            board_cache_items: Vec::new(),
+            timeline_cache_key: None,
+            timeline_cache_hits: Vec::new(),
+            card_heights: HashMap::new(),
             preview: None,
             selected_order: Vec::new(),
             step_paste_cursor: 0,
@@ -814,28 +855,48 @@ impl ClipMindApp {
             self.collection_filter = None;
         }
 
-        // Compute smart suggestions only from full unfiltered list when needed (fast on ≤500 items).
-        let all_for_suggestions = if self.filter == HistoryFilter::All
+        let all_items_fresh = if self.filter == HistoryFilter::All
             && self.search.trim().is_empty()
             && self.date_filter == DateFilter::All
             && self.app_filter.is_none()
             && self.collection_filter.is_none()
         {
-            None
+            self.items.clone()
         } else {
-            Some(self.history.list(HistoryFilter::All, ""))
+            self.history.list(HistoryFilter::All, "")
         };
-        let source_items = all_for_suggestions.as_deref().unwrap_or(&self.items);
         let dismissed = self.history.list_dismissed_suggestions();
         self.collection_suggestions = related::compute_collection_suggestions(
-            source_items,
+            &all_items_fresh,
             &self.collections,
             &self.collection_memberships,
             &dismissed,
             8,
         );
-        self.related_clusters = related::find_related_clusters(source_items, 6);
-        self.duplicate_groups = screenshot_intel::find_duplicate_screenshot_groups(source_items);
+        self.related_clusters = related::find_related_clusters(&all_items_fresh, 6);
+        self.duplicate_groups = screenshot_intel::find_duplicate_screenshot_groups(&all_items_fresh);
+        self.smart_board_counts = compute_smart_board_counts(&all_items_fresh);
+        self.all_items_cache = all_items_fresh;
+        self.reload_generation = self.reload_generation.wrapping_add(1);
+
+        // Refresh cached classifications only for new or changed text items.
+        let mut next_cls_cache = HashMap::with_capacity(self.all_items_cache.len());
+        for item in &self.all_items_cache {
+            if item.kind == ClipKind::Text {
+                if let Some((prev_hash, prev_cls)) = self.classification_cache.get(&item.id) {
+                    if prev_hash == &item.content_hash {
+                        next_cls_cache.insert(item.id, (prev_hash.clone(), prev_cls.clone()));
+                        continue;
+                    }
+                }
+                let cls = classifier::classify_text(item.text_content.as_deref().unwrap_or(""));
+                next_cls_cache.insert(item.id, (item.content_hash.clone(), cls));
+            }
+        }
+        self.classification_cache = next_cls_cache;
+
+        let live_all_ids: HashSet<i64> = self.all_items_cache.iter().map(|i| i.id).collect();
+        self.card_heights.retain(|id, _| live_all_ids.contains(id));
 
         if self.items.is_empty() {
             self.selected_index = 0;
@@ -993,20 +1054,18 @@ impl ClipMindApp {
     }
 
     fn open_preview(&mut self, ctx: &egui::Context, item: ClipItem) {
-        let mut full_texture = None;
-        let mut load_error = None;
         if item.kind == ClipKind::Image {
-            match self.history.load_full_rgba(&item.content_hash) {
-                Ok((w, h, rgba)) => {
-                    let image = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
-                    full_texture = Some(ctx.load_texture(
-                        format!("preview-{}", item.content_hash),
-                        image,
-                        TextureOptions::LINEAR,
-                    ));
+            let hash = item.content_hash.clone();
+            let path = self.history.image_path(&hash);
+            let queue = Arc::clone(&self.preview_img_results);
+            let ctx_img = ctx.clone();
+            std::thread::spawn(move || {
+                let res = image_store::load_png_rgba_from_path(&path);
+                if let Ok(mut q) = queue.lock() {
+                    q.push((hash, res));
                 }
-                Err(err) => load_error = Some(err),
-            }
+                ctx_img.request_repaint();
+            });
         }
         let edit_text = if item.kind == ClipKind::Text {
             item.text_content.clone().unwrap_or_default()
@@ -1015,8 +1074,8 @@ impl ClipMindApp {
         };
         self.preview = Some(PreviewState {
             item,
-            full_texture,
-            load_error,
+            full_texture: None,
+            load_error: None,
             zoom: 1.0,
             crop_mode: false,
             crop_rect: [0.0, 0.0, 1.0, 1.0],
@@ -1102,9 +1161,9 @@ impl ClipMindApp {
             macos::configure_fullscreen_overlay();
         }
 
-        // Smooth lightweight ease-out fade + 10px upward glide (~130ms) on open.
+        // Smooth lightweight ease-out fade + 10px upward glide (90ms) on open.
         if let Some(started) = self.open_anim_start {
-            const OPEN_SECS: f64 = 0.13;
+            const OPEN_SECS: f64 = 0.09;
             let t = (started.elapsed().as_secs_f64() / OPEN_SECS).clamp(0.0, 1.0);
             let eased = 1.0 - (1.0 - t).powi(3);
             macos::set_window_alpha(eased);
@@ -1276,6 +1335,58 @@ impl ClipMindApp {
             }
         }
 
+        // Drain completed background thumbnail decodes.
+        let finished_thumbs: Vec<(String, u32, u32, Vec<u8>)> = self
+            .thumb_results
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default();
+        if !finished_thumbs.is_empty() {
+            for (hash, w, h, rgba) in finished_thumbs {
+                self.thumb_in_flight.remove(&hash);
+                if w > 0 && h > 0 && !rgba.is_empty() && !self.thumb_cache.contains_key(&hash) {
+                    let image = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+                    let handle =
+                        ctx.load_texture(format!("thumb-{hash}"), image, TextureOptions::LINEAR);
+                    self.thumb_cache.insert(hash, handle);
+                }
+            }
+            if self.window_visible {
+                ctx.request_repaint();
+            }
+        }
+
+        // Drain completed background preview full-image decodes.
+        let finished_previews: Vec<(String, Result<(u32, u32, Vec<u8>), String>)> = self
+            .preview_img_results
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default();
+        for (hash, res) in finished_previews {
+            if let Some(pr) = self.preview.as_mut() {
+                if pr.item.kind == ClipKind::Image && pr.item.content_hash == hash {
+                    match res {
+                        Ok((w, h, rgba)) => {
+                            let image =
+                                ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+                            pr.full_texture = Some(ctx.load_texture(
+                                format!("preview-{hash}"),
+                                image,
+                                TextureOptions::LINEAR,
+                            ));
+                            pr.load_error = None;
+                        }
+                        Err(err) => {
+                            pr.load_error = Some(err);
+                        }
+                    }
+                    if self.window_visible {
+                        ctx.request_repaint();
+                    }
+                }
+            }
+        }
+
         // Drain completed background AI responses.
         let finished_ai: Vec<(i64, Result<String, String>)> = self
             .ai_results
@@ -1443,20 +1554,45 @@ impl ClipMindApp {
     }
 
     fn ensure_thumbnails_loaded(&mut self, ctx: &egui::Context) {
-        let missing: Vec<String> = self
+        const MAX_IN_FLIGHT_THUMBS: usize = 6;
+        if self.thumb_in_flight.len() >= MAX_IN_FLIGHT_THUMBS {
+            return;
+        }
+        let budget = MAX_IN_FLIGHT_THUMBS - self.thumb_in_flight.len();
+        let missing: Vec<(String, std::path::PathBuf, std::path::PathBuf)> = self
             .items
             .iter()
-            .filter(|i| i.kind == ClipKind::Image && !self.thumb_cache.contains_key(&i.content_hash))
-            .map(|i| i.content_hash.clone())
+            .filter(|i| {
+                i.kind == ClipKind::Image
+                    && !self.thumb_cache.contains_key(&i.content_hash)
+                    && !self.thumb_in_flight.contains(&i.content_hash)
+            })
+            .take(budget)
+            .map(|i| {
+                let h = i.content_hash.clone();
+                let t = self.history.thumb_path(&h);
+                let f = self.history.image_path(&h);
+                (h, t, f)
+            })
             .collect();
 
-        for hash in missing {
-            if let Ok((w, h, rgba)) = self.history.load_thumb_rgba(&hash) {
-                let image = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
-                let handle =
-                    ctx.load_texture(format!("thumb-{hash}"), image, TextureOptions::LINEAR);
-                self.thumb_cache.insert(hash, handle);
-            }
+        for (hash, thumb_path, full_path) in missing {
+            self.thumb_in_flight.insert(hash.clone());
+            let queue = Arc::clone(&self.thumb_results);
+            let ctx_thumb = ctx.clone();
+            std::thread::spawn(move || {
+                let path = if thumb_path.exists() {
+                    &thumb_path
+                } else {
+                    &full_path
+                };
+                let payload = image_store::load_png_rgba_from_path(path)
+                    .unwrap_or((0, 0, Vec::new()));
+                if let Ok(mut q) = queue.lock() {
+                    q.push((hash, payload.0, payload.1, payload.2));
+                }
+                ctx_thumb.request_repaint();
+            });
         }
     }
 
@@ -2535,7 +2671,7 @@ impl ClipMindApp {
         egui::ScrollArea::vertical()
             .id_salt("history_scroll")
             .auto_shrink([false, false])
-            .show(ui, |ui| {
+            .show_viewport(ui, |ui, viewport| {
                 Frame::new()
                     .inner_margin(Margin {
                         left: 14,
@@ -2627,7 +2763,29 @@ impl ClipMindApp {
                             return;
                         }
 
+                        let content_top_y = ui.cursor().min.y;
+                        let cull_top = viewport.min.y - 260.0;
+                        let cull_bottom = viewport.max.y + 260.0;
                         for (idx, item) in self.items.iter().enumerate() {
+                            let is_selected = idx == self.selected_index;
+                            let est_h = self
+                                .card_heights
+                                .get(&item.id)
+                                .copied()
+                                .unwrap_or(if item.kind == ClipKind::Image {
+                                    170.0
+                                } else {
+                                    82.0
+                                });
+                            let rel_y = ui.cursor().min.y - content_top_y;
+                            let in_viewport =
+                                rel_y + est_h >= cull_top && rel_y <= cull_bottom;
+                            if !in_viewport && !(do_scroll_to_selected && is_selected) {
+                                ui.allocate_space(Vec2::new(card_outer_w, est_h));
+                                ui.add_space(6.0);
+                                continue;
+                            }
+
                             let thumb_tex = if item.kind == ClipKind::Image {
                                 self.thumb_cache.get(&item.content_hash)
                             } else {
@@ -2638,15 +2796,19 @@ impl ClipMindApp {
                                 .iter()
                                 .position(|&id| id == item.id)
                                 .map(|pos| pos + 1);
-                            let is_selected = idx == self.selected_index;
                             let just_copied = self
                                 .copied_feedback
                                 .is_some_and(|(cid, exp)| cid == item.id && Instant::now() < exp);
+                            let cached_cls = self
+                                .classification_cache
+                                .get(&item.id)
+                                .map(|(_, c)| c);
 
                             let (card_rect, card_action) = draw_clip_card(
                                 ui,
                                 idx,
                                 item,
+                                cached_cls,
                                 thumb_tex,
                                 order_num,
                                 is_selected,
@@ -2661,6 +2823,9 @@ impl ClipMindApp {
                                 &self.workflows,
                                 p,
                             );
+                            if card_rect.height() > 16.0 {
+                                self.card_heights.insert(item.id, card_rect.height());
+                            }
                             if do_scroll_to_selected && is_selected {
                                 ui.scroll_to_rect(card_rect, Some(Align::Center));
                             }
@@ -3642,6 +3807,12 @@ impl ClipMindApp {
                                             RichText::new(format!("Could not load image: {err}"))
                                                 .color(p.accent_red),
                                         );
+                                    } else {
+                                        ui.label(
+                                            RichText::new("Loading image preview…")
+                                                .size(12.5)
+                                                .color(p.text_muted),
+                                        );
                                     }
                                 }
                             });
@@ -3811,8 +3982,6 @@ impl ClipMindApp {
             return;
         }
 
-        // Load full unfiltered list once per frame so Smart Boards always reflect live history.
-        let all_items = self.history.list(HistoryFilter::All, "");
         let card_outer_w = (ui.available_width() - 32.0).max(240.0);
 
         // Ensure something useful is always selected (defaults to Code & JSON Smart Board).
@@ -3820,26 +3989,54 @@ impl ClipMindApp {
             self.selected_smart_board = Some(SmartBoard::CodeJson);
         }
 
-        // Collect board items for whichever Smart Board or Custom Board is active.
+        // Collect board items from the cached snapshot (recomputed only when selection/search/history changes).
         let active_custom_col = self
             .selected_collection_id
             .and_then(|cid| self.collections.iter().find(|c| c.id == cid).cloned());
         let search_q = self.collection_search.trim().to_ascii_lowercase();
-
-        let board_items: Vec<ClipItem> = if let Some(ref col) = active_custom_col {
-            let member_ids = self.collection_memberships.get(&col.id);
-            all_items
+        let board_key = (
+            self.selected_collection_id,
+            self.selected_smart_board,
+            search_q.clone(),
+            self.reload_generation,
+        );
+        if self.board_cache_key.as_ref() != Some(&board_key) {
+            self.board_cache_items = if let Some(ref col) = active_custom_col {
+                let member_ids = self.collection_memberships.get(&col.id);
+                self.all_items_cache
+                    .iter()
+                    .filter(|it| member_ids.is_some_and(|set| set.contains(&it.id)))
+                    .filter(|it| item_matches_simple_search(it, &search_q))
+                    .cloned()
+                    .collect()
+            } else if let Some(sb) = self.selected_smart_board {
+                self.all_items_cache
+                    .iter()
+                    .filter(|it| sb.matches(it))
+                    .filter(|it| item_matches_simple_search(it, &search_q))
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            self.board_cache_key = Some(board_key);
+        }
+        let board_items = self.board_cache_items.clone();
+        let smart_board_counts = self.smart_board_counts;
+        let quick_add_preview: Vec<(i64, String)> = if let Some(ref col) = active_custom_col {
+            let already = self.collection_memberships.get(&col.id);
+            self.all_items_cache
                 .iter()
-                .filter(|it| member_ids.is_some_and(|set| set.contains(&it.id)))
-                .filter(|it| item_matches_simple_search(it, &search_q))
-                .cloned()
-                .collect()
-        } else if let Some(sb) = self.selected_smart_board {
-            all_items
-                .iter()
-                .filter(|it| sb.matches(it))
-                .filter(|it| item_matches_simple_search(it, &search_q))
-                .cloned()
+                .filter(|it| !already.is_some_and(|s| s.contains(&it.id)))
+                .take(4)
+                .map(|it| {
+                    let lbl: String = if it.is_sensitive() && self.settings.mask_secrets {
+                        "Masked key".to_string()
+                    } else {
+                        it.preview_title().chars().take(18).collect()
+                    };
+                    (it.id, lbl)
+                })
                 .collect()
         } else {
             Vec::new()
@@ -3890,8 +4087,8 @@ impl ClipMindApp {
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
-                            for sb in SmartBoard::ALL {
-                                let count = all_items.iter().filter(|it| sb.matches(it)).count();
+                            for (sb_idx, sb) in SmartBoard::ALL.into_iter().enumerate() {
+                                let count = smart_board_counts[sb_idx];
                                 let active = active_custom_col.is_none()
                                     && self.selected_smart_board == Some(sb);
                                 let accent = match sb {
@@ -4189,13 +4386,7 @@ impl ClipMindApp {
                                         }
                                     });
 
-                                    let already = self.collection_memberships.get(&col.id);
-                                    let quick_add: Vec<&ClipItem> = all_items
-                                        .iter()
-                                        .filter(|it| !already.is_some_and(|s| s.contains(&it.id)))
-                                        .take(4)
-                                        .collect();
-                                    if !quick_add.is_empty() {
+                                    if !quick_add_preview.is_empty() {
                                         ui.add_space(5.0);
                                         ui.horizontal_wrapped(|ui| {
                                             ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
@@ -4204,20 +4395,13 @@ impl ClipMindApp {
                                                     .size(10.0)
                                                     .color(p.text_muted),
                                             );
-                                            for it in quick_add {
-                                                let lbl: String = if it.is_sensitive()
-                                                    && self.settings.mask_secrets
-                                                {
-                                                    "Masked key".to_string()
-                                                } else {
-                                                    it.preview_title().chars().take(18).collect()
-                                                };
+                                            for (it_id, lbl) in &quick_add_preview {
                                                 if ui
                                                     .add(secondary_button(&format!("+ {lbl}"), p))
                                                     .clicked()
                                                 {
                                                     self.history
-                                                        .add_item_to_collection(col.id, it.id);
+                                                        .add_item_to_collection(col.id, *it_id);
                                                     self.reload_items();
                                                     self.set_toast("Added to board");
                                                 }
@@ -4718,16 +4902,28 @@ impl ClipMindApp {
                 });
             });
 
-        let filters = SearchFilters {
-            filter: self.timeline_type_filter,
-            date: DateFilter::All,
-            app: self.timeline_app_filter.clone(),
-            collection_id: None,
-            exact_day: self.timeline_exact_day,
-        };
-        let mut hits = self.history.search(&self.timeline_search, &filters);
-        // Timeline is strictly chronological (newest first) regardless of pin status.
-        hits.sort_by(|a, b| b.item.created_at.cmp(&a.item.created_at));
+        let timeline_key = (
+            self.timeline_search.clone(),
+            self.timeline_type_filter,
+            self.timeline_app_filter.clone(),
+            self.timeline_exact_day,
+            self.reload_generation,
+        );
+        if self.timeline_cache_key.as_ref() != Some(&timeline_key) {
+            let filters = SearchFilters {
+                filter: self.timeline_type_filter,
+                date: DateFilter::All,
+                app: self.timeline_app_filter.clone(),
+                collection_id: None,
+                exact_day: self.timeline_exact_day,
+            };
+            let mut fresh_hits = self.history.search(&self.timeline_search, &filters);
+            // Timeline is strictly chronological (newest first) regardless of pin status.
+            fresh_hits.sort_by(|a, b| b.item.created_at.cmp(&a.item.created_at));
+            self.timeline_cache_hits = fresh_hits;
+            self.timeline_cache_key = Some(timeline_key);
+        }
+        let hits = self.timeline_cache_hits.clone();
 
         let today = Local::now().date_naive();
         let yesterday = today.pred_opt().unwrap_or(today);
@@ -6471,6 +6667,9 @@ impl eframe::App for ClipMindApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if !self.window_visible && self.close_anim_start.is_none() {
+            return;
+        }
         let ctx = ui.ctx().clone();
         self.handle_shortcut_recording(&ctx);
 
@@ -6503,10 +6702,19 @@ impl eframe::App for ClipMindApp {
     }
 }
 
+fn compute_smart_board_counts(items: &[ClipItem]) -> [usize; 7] {
+    let mut counts = [0usize; 7];
+    for (idx, sb) in SmartBoard::ALL.into_iter().enumerate() {
+        counts[idx] = items.iter().filter(|it| sb.matches(it)).count();
+    }
+    counts
+}
+
 fn draw_clip_card(
     ui: &mut egui::Ui,
     idx: usize,
     item: &ClipItem,
+    cached_classification: Option<&classifier::TextClassification>,
     thumb: Option<&TextureHandle>,
     order_num: Option<usize>,
     is_selected: bool,
@@ -6523,10 +6731,14 @@ fn draw_clip_card(
 ) -> (egui::Rect, Option<CardAction>) {
     let mut action: Option<CardAction> = None;
 
-    let classification = if item.kind == ClipKind::Text {
-        Some(classifier::classify_text(
-            item.text_content.as_deref().unwrap_or(""),
-        ))
+    let classification: Option<classifier::TextClassification> = if item.kind == ClipKind::Text {
+        Some(
+            cached_classification
+                .cloned()
+                .unwrap_or_else(|| {
+                    classifier::classify_text(item.text_content.as_deref().unwrap_or(""))
+                }),
+        )
     } else {
         None
     };

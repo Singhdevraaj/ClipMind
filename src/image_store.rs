@@ -71,16 +71,30 @@ impl ImageStore {
         let full_path = self.image_path(&hash);
         let thumb_path = self.thumb_path(&hash);
 
+        let full_ok = fs::metadata(&full_path).is_ok_and(|m| m.len() > 0);
+        let thumb_ok = fs::metadata(&thumb_path).is_ok_and(|m| m.len() > 0);
+
+        // Fast path: when both PNG and thumbnail already exist, read dimensions
+        // directly from the 24-byte IHDR header with zero full-image decode.
+        if full_ok && thumb_ok {
+            if let Some((width, height)) = read_png_dimensions(png_bytes) {
+                return Ok(StoredImage {
+                    hash,
+                    width,
+                    height,
+                    png_byte_size: png_bytes.len(),
+                });
+            }
+        }
+
         let decoded = image::load_from_memory_with_format(png_bytes, ImageFormat::Png)
             .map_err(|e| format!("Failed to decode pasteboard PNG: {e}"))?;
         let width = decoded.width();
         let height = decoded.height();
 
-        let full_ok = fs::metadata(&full_path).is_ok_and(|m| m.len() > 0);
         if !full_ok {
             write_atomic(&full_path, png_bytes)?;
         }
-        let thumb_ok = fs::metadata(&thumb_path).is_ok_and(|m| m.len() > 0);
         if !thumb_ok {
             let thumb = decoded.thumbnail(THUMB_MAX_WIDTH, THUMB_MAX_HEIGHT);
             let mut thumb_bytes = Vec::new();
@@ -226,6 +240,20 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
     out
 }
 
+pub fn read_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.len() < 24 || &bytes[0..8] != PNG_SIG || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    (width > 0 && height > 0).then_some((width, height))
+}
+
+pub fn load_png_rgba_from_path(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
+    load_png_rgba(path)
+}
+
 fn load_png_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
     let decoded = image::open(path)
         .map_err(|e| format!("Failed to decode stored image: {e}"))?
@@ -335,6 +363,8 @@ mod tests {
         assert_eq!(fs::read(store.image_path(&hash)).unwrap(), png);
         assert!(fs::metadata(store.thumb_path(&hash)).unwrap().len() > 0);
         assert!(!store.image_path(&hash).with_extension("png.tmp").exists());
+        assert_eq!(read_png_dimensions(&png), Some((2, 2)));
+        assert_eq!(read_png_dimensions(b"not a png"), None);
 
         let _ = fs::remove_dir_all(&base);
     }

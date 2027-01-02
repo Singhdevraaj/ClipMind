@@ -443,6 +443,10 @@ impl HistoryManager {
         self.images.image_path(hash)
     }
 
+    pub fn thumb_path(&self, hash: &str) -> PathBuf {
+        self.images.thumb_path(hash)
+    }
+
     pub fn set_ocr_text(&self, id: i64, text: &str) {
         let _ = self.db.set_ocr_text(id, text);
     }

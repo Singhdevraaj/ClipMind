@@ -191,6 +191,53 @@ impl AiRequestConfig {
     }
 }
 
+/// Returns true when a request leaves the local machine (cloud APIs or non-loopback Ollama URL).
+pub fn is_cloud_request(provider: AiProvider, base_url: &str) -> bool {
+    match provider {
+        AiProvider::Off => false,
+        AiProvider::Gemini => true,
+        AiProvider::OpenAi | AiProvider::Ollama => {
+            let url = if base_url.trim().is_empty() {
+                provider.default_base_url()
+            } else {
+                base_url.trim()
+            };
+            !is_loopback_url(url)
+        }
+    }
+}
+
+fn is_loopback_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"))
+        .unwrap_or(&lower);
+    let host_port = rest.split('/').next().unwrap_or(rest);
+    if host_port.starts_with('[') {
+        return host_port.starts_with("[::1]");
+    }
+    let host = host_port.split(':').next().unwrap_or(host_port);
+    matches!(host, "localhost" | "127.0.0.1")
+}
+
+/// Redacts detected secrets before sending text to cloud AI endpoints unless
+/// `include_secrets` is explicitly `true` for that action.
+/// Returns `(prepared_text, was_redacted)`.
+pub fn prepare_ai_input(
+    text: &str,
+    provider: AiProvider,
+    base_url: &str,
+    include_secrets: bool,
+) -> (String, bool) {
+    if !include_secrets && is_cloud_request(provider, base_url) {
+        if let Some(redacted) = crate::classifier::redact_if_secret(text) {
+            return (redacted, true);
+        }
+    }
+    (text.to_string(), false)
+}
+
 /// Runs an AI action synchronously (call on a background thread so UI never blocks).
 pub fn run_ai_action(
     cfg: &AiRequestConfig,
@@ -594,5 +641,38 @@ mod tests {
         );
         assert!(format_security_add_command("svc", "gemini", "bad\nkey").is_err());
         assert!(format_security_add_command("svc", "gemini", "bad\rkey").is_err());
+    }
+
+    #[test]
+    fn cloud_ai_redacts_secrets_by_default_while_local_ollama_keeps_text() {
+        let secret = "sk-proj-1234567890abcdefghijklmnop";
+
+        // Cloud Gemini redacts by default, allows opt-in per action.
+        let (redacted, did_redact) = prepare_ai_input(secret, AiProvider::Gemini, "", false);
+        assert!(did_redact);
+        assert!(!redacted.contains(secret));
+        assert!(redacted.contains("[REDACTED API KEY]"));
+
+        let (raw, did_redact_opt_in) = prepare_ai_input(secret, AiProvider::Gemini, "", true);
+        assert!(!did_redact_opt_in);
+        assert_eq!(raw, secret);
+
+        // Cloud OpenAI redacts by default.
+        let (oa_red, oa_flag) =
+            prepare_ai_input(secret, AiProvider::OpenAi, "https://api.openai.com/v1", false);
+        assert!(oa_flag);
+        assert!(!oa_red.contains(secret));
+
+        // Localhost Ollama stays on-device and keeps text unchanged.
+        let (local, local_flag) =
+            prepare_ai_input(secret, AiProvider::Ollama, "http://localhost:11434", false);
+        assert!(!local_flag);
+        assert_eq!(local, secret);
+
+        // Remote Ollama URL is treated as cloud and redacted by default.
+        let (remote, remote_flag) =
+            prepare_ai_input(secret, AiProvider::Ollama, "https://ollama.example.com", false);
+        assert!(remote_flag);
+        assert!(!remote.contains(secret));
     }
 }

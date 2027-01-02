@@ -760,10 +760,16 @@ impl ClipMindApp {
             pr.ai_error = None;
         }
         let cfg = self.ai_config();
+        let include_secrets = std::mem::take(&mut self.include_secrets_ai);
+        let (prepared_text, was_redacted) =
+            ai::prepare_ai_input(&input_text, cfg.provider, cfg.effective_base_url(), include_secrets);
+        if was_redacted {
+            self.set_toast("Detected secret redacted before sending to cloud AI");
+        }
         let queue = Arc::clone(&self.ai_results);
         let ctx_ai = ctx.clone();
         std::thread::spawn(move || {
-            let res = ai::run_ai_action(&cfg, action, &input_text);
+            let res = ai::run_ai_action(&cfg, action, &prepared_text);
             if let Ok(mut q) = queue.lock() {
                 q.push((item_id, res));
             }
@@ -3651,6 +3657,19 @@ impl ClipMindApp {
                                         do_ai_action = Some((action, src_text.clone()));
                                     }
                                 }
+                                if ai::is_cloud_request(
+                                    self.settings.ai_provider,
+                                    &self.settings.ai_base_url,
+                                ) && classifier::classify_text(&src_text).secret.is_some()
+                                {
+                                    ui.checkbox(
+                                        &mut self.include_secrets_ai,
+                                        "Include detected secret",
+                                    )
+                                    .on_hover_text(
+                                        "Cloud AI redacts detected secrets by default. Check only for this action if you want to send the raw value.",
+                                    );
+                                }
                                 if preview.ai_busy {
                                     ui.label(
                                         RichText::new(format!("Running {}…", preview.ai_action_label))
@@ -5472,6 +5491,10 @@ impl ClipMindApp {
                                         }
                                     }
 
+                                    if !self.selected_order.is_empty() {
+                                        ui.checkbox(&mut self.include_secrets_export, "Secrets")
+                                            .on_hover_text("Include detected secrets when appending (off by default)");
+                                    }
                                     if !self.selected_order.is_empty()
                                         && ui
                                             .add(secondary_button(

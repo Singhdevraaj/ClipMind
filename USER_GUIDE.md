@@ -7,7 +7,7 @@ A quick, practical guide to everything ClipMind can do and how to get the most o
 ## 1. Getting Started
 
 ### First Launch
-1. Open **`ClipMind.app`** from **Applications** (or press **`Ctrl + Option + V`**).
+1. Open **`ClipMind.app`** from **Applications** (or press **`Cmd + Shift + V`**).
    *(If this is your first time opening it from a downloaded DMG, right-click `ClipMind.app` → **Open → Open**.)*
 2. Turn on auto-start so ClipMind quietly saves your copies even after restarting your Mac:
    - Open **Settings → Startup & Behavior**.
@@ -22,8 +22,8 @@ A quick, practical guide to everything ClipMind can do and how to get the most o
 
 | Action | How | Keeps saving copies? |
 |---|---|---|
-| **Open / Hide from any app** | Press **`Ctrl + Option + V`** (or your custom shortcut) | Yes |
-| **Open over a fullscreen app** | Press **`Ctrl + Option + V`** — floats right on top without leaving fullscreen | Yes |
+| **Open / Hide from any app** | Press **`Cmd + Shift + V`** (or your custom shortcut) | Yes |
+| **Open over a fullscreen app** | Press **`Cmd + Shift + V`** — floats right on top without leaving fullscreen | Yes |
 | **Hide window** | Click **`Hide`**, press **`Esc`**, or click red **`×`** | Yes |
 | **Reopen when hidden** | Click the **Dock icon**, **`/Applications/ClipMind.app`**, or **Menu Bar → Show ClipMind** | Yes |
 | **Pause temporarily (e.g. passwords)** | Click **`● Live`** pill in header (or **Menu Bar → Pause Monitoring**) | No (until resumed) |
@@ -135,7 +135,7 @@ Open **Settings** from the top-right header (or **Menu Bar → Settings…**):
 
 | Shortcut / Action | What It Does |
 |---|---|
-| **`Ctrl + Option + V`** (default) | Toggle ClipMind open/hidden from any app (including fullscreen) |
+| **`Cmd + Shift + V`** (default) | Toggle ClipMind open/hidden from any app (including fullscreen) |
 | **`Esc`** | Closes Preview → clears Search → hides ClipMind |
 | **`Cmd + C`** | Saves copied text/image to ClipMind automatically |
 | **`Cmd + Ctrl + Shift + 4`** | Takes a screenshot to clipboard — saved automatically |

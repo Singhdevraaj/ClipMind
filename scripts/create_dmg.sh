@@ -36,13 +36,15 @@ How to Install
     xattr -dr com.apple.quarantine /Applications/ClipMind.app)
 
 First-Time Setup
-- Default global shortcut: Ctrl + Option + V (customizable in Settings).
+- Default global shortcut: Cmd + Shift + V (customizable in Settings).
 - Turn on "Settings -> Start automatically in background when Mac starts"
   so ClipMind keeps saving copies silently after every restart.
 - Click "Hide" (or press Esc / close button) to keep saving in the background.
 
-Privacy
-- 100% local on your Mac (zero network access, zero cloud sync).
+Privacy & Safety
+- Local-first on your Mac (zero cloud sync; optional AI is Off by default).
+- Skips concealed/transient copies from password managers automatically.
+- Redacts detected secrets by default in exports, notes, and cloud AI requests.
 - Data is stored privately in ~/Library/Application Support/com.clipmind.app/
 TXT
 

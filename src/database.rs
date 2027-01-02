@@ -197,6 +197,7 @@ impl Database {
             }
         }
 
+        let _ = self.conn.pragma_update(None, "user_version", 2);
         Ok(())
     }
 
@@ -567,10 +568,11 @@ impl Database {
         Ok((text, img, pinned, ocr, files, link_items))
     }
 
-    /// Deletes a single item. Returns `Some(hash)` if it was an image whose file is no longer referenced.
+    /// Deletes a single item atomically across `items` and `items_fts`.
+    /// Returns `Some(hash)` if it was an image whose file is no longer referenced.
     pub fn delete_item(&self, id: i64) -> rusqlite::Result<Option<String>> {
-        let info: Option<(String, String)> = self
-            .conn
+        let tx = self.conn.unchecked_transaction()?;
+        let info: Option<(String, String)> = tx
             .query_row(
                 "SELECT kind, content_hash FROM items WHERE id = ?1",
                 params![id],
@@ -578,43 +580,49 @@ impl Database {
             )
             .optional()?;
 
-        self.conn
-            .execute("DELETE FROM items WHERE id = ?1", params![id])?;
-        let _ = self
-            .conn
-            .execute("DELETE FROM items_fts WHERE item_id = ?1", params![id]);
+        tx.execute("DELETE FROM items WHERE id = ?1", params![id])?;
+        tx.execute("DELETE FROM items_fts WHERE item_id = ?1", params![id])?;
 
-        if let Some((kind, hash)) = info {
-            if kind == "image" && !self.is_image_hash_referenced(&hash)? {
-                return Ok(Some(hash));
+        let orphan = if let Some((kind, hash)) = info {
+            if kind == "image" {
+                let count: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM items WHERE kind = 'image' AND content_hash = ?1",
+                    params![&hash],
+                    |row| row.get(0),
+                )?;
+                (count == 0).then_some(hash)
+            } else {
+                None
             }
-        }
-        Ok(None)
+        } else {
+            None
+        };
+        tx.commit()?;
+        Ok(orphan)
     }
 
-    /// Enforces `max_items` on **unpinned** items by deleting the oldest unpinned rows.
+    /// Enforces `max_items` on **unpinned** items atomically across `items` and `items_fts`.
     /// Pinned items are always preserved.
     /// Returns any image hashes that are no longer referenced anywhere in SQLite.
     pub fn prune_to_limit(&self, max_items: usize) -> rusqlite::Result<Vec<String>> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT id, kind, content_hash FROM items
-             WHERE pinned = 0
-             ORDER BY id DESC
-             LIMIT -1 OFFSET ?1",
-        )?;
-        let stale: Vec<(i64, String, String)> = stmt
-            .query_map(params![max_items as i64], |row| {
+        let tx = self.conn.unchecked_transaction()?;
+        let stale: Vec<(i64, String, String)> = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT id, kind, content_hash FROM items
+                 WHERE pinned = 0
+                 ORDER BY id DESC
+                 LIMIT -1 OFFSET ?1",
+            )?;
+            let rows = stmt.query_map(params![max_items as i64], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
 
         let mut candidate_hashes = Vec::new();
         for (id, kind, hash) in stale {
-            self.conn
-                .execute("DELETE FROM items WHERE id = ?1", params![id])?;
-            let _ = self
-                .conn
-                .execute("DELETE FROM items_fts WHERE item_id = ?1", params![id]);
+            tx.execute("DELETE FROM items WHERE id = ?1", params![id])?;
+            tx.execute("DELETE FROM items_fts WHERE item_id = ?1", params![id])?;
             if kind == "image" {
                 candidate_hashes.push(hash);
             }
@@ -622,27 +630,35 @@ impl Database {
 
         let mut orphans = Vec::new();
         for hash in candidate_hashes {
-            if !self.is_image_hash_referenced(&hash)? && !orphans.contains(&hash) {
+            let count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM items WHERE kind = 'image' AND content_hash = ?1",
+                params![&hash],
+                |row| row.get(0),
+            )?;
+            if count == 0 && !orphans.contains(&hash) {
                 orphans.push(hash);
             }
         }
+        tx.commit()?;
         Ok(orphans)
     }
 
-    /// Clears all unpinned items, keeping pinned items intact.
+    /// Clears all unpinned items atomically, keeping pinned items intact.
     /// Returns the set of image hashes still referenced by pinned items.
     pub fn clear_unpinned(&self) -> rusqlite::Result<HashSet<String>> {
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
             "DELETE FROM items_fts WHERE item_id IN (SELECT id FROM items WHERE pinned = 0)",
             [],
         )?;
-        self.conn.execute("DELETE FROM items WHERE pinned = 0", [])?;
-        let mut stmt = self
-            .conn
-            .prepare_cached("SELECT DISTINCT content_hash FROM items WHERE kind = 'image'")?;
-        let kept = stmt
-            .query_map([], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<HashSet<String>>>()?;
+        tx.execute("DELETE FROM items WHERE pinned = 0", [])?;
+        let kept = {
+            let mut stmt = tx
+                .prepare_cached("SELECT DISTINCT content_hash FROM items WHERE kind = 'image'")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<HashSet<String>>>()?
+        };
+        tx.commit()?;
         Ok(kept)
     }
 
@@ -1245,12 +1261,15 @@ impl Database {
             return Ok(Vec::new());
         }
 
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT id, kind, text_content, content_hash, created_at FROM items WHERE pinned = 0",
-        )?;
-        let rows: Vec<(i64, String, Option<String>, String, i64)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let tx = self.conn.unchecked_transaction()?;
+        let rows: Vec<(i64, String, Option<String>, String, i64)> = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT id, kind, text_content, content_hash, created_at FROM items WHERE pinned = 0",
+            )?;
+            let mapped =
+                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
+            mapped.collect::<rusqlite::Result<Vec<_>>>()?
+        };
 
         let mut candidate_hashes = Vec::new();
         for (id, kind, text_opt, hash, created_at) in rows {
@@ -1271,22 +1290,16 @@ impl Database {
                     .is_some_and(|limit| age >= limit)
             };
             let expired_sensitive = kind == "text"
-                && policy
-                    .sensitive
-                    .max_age_secs()
-                    .is_some_and(|limit| {
-                        age >= limit
-                            && text_opt
-                                .as_deref()
-                                .is_some_and(|t| crate::classifier::classify_text(t).secret.is_some())
-                    });
+                && policy.sensitive.max_age_secs().is_some_and(|limit| {
+                    age >= limit
+                        && text_opt
+                            .as_deref()
+                            .is_some_and(|t| crate::classifier::classify_text(t).secret.is_some())
+                });
 
             if expired_unpinned || expired_kind || expired_sensitive {
-                self.conn
-                    .execute("DELETE FROM items WHERE id = ?1", params![id])?;
-                let _ = self
-                    .conn
-                    .execute("DELETE FROM items_fts WHERE item_id = ?1", params![id]);
+                tx.execute("DELETE FROM items WHERE id = ?1", params![id])?;
+                tx.execute("DELETE FROM items_fts WHERE item_id = ?1", params![id])?;
                 if kind == "image" {
                     candidate_hashes.push(hash);
                 }
@@ -1295,10 +1308,16 @@ impl Database {
 
         let mut orphans = Vec::new();
         for hash in candidate_hashes {
-            if !self.is_image_hash_referenced(&hash)? && !orphans.contains(&hash) {
+            let count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM items WHERE kind = 'image' AND content_hash = ?1",
+                params![&hash],
+                |row| row.get(0),
+            )?;
+            if count == 0 && !orphans.contains(&hash) {
                 orphans.push(hash);
             }
         }
+        tx.commit()?;
         Ok(orphans)
     }
 
@@ -1891,6 +1910,41 @@ mod tests {
             .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
             .unwrap();
         assert!(timeout_ms >= 3000, "expected >= 3000ms busy_timeout, got {timeout_ms}");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn user_version_and_atomic_delete_keep_fts_in_sync() {
+        let (db, path) = temp_db("atomic_tx");
+        let ver: i64 = db
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 2);
+
+        let id1 = db.insert_text("uniquealpha token", "ha1", 1).unwrap();
+        let id2 = db.insert_text("uniquebeta token", "ha2", 2).unwrap();
+        let img1 = db.insert_image("himg_tx", 10, 10, 100, 3).unwrap();
+        assert_eq!(db.search_items("uniquealpha", &SearchFilters::default()).unwrap().len(), 1);
+
+        assert_eq!(db.delete_item(id1).unwrap(), None);
+        let fts_left: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM items_fts WHERE item_id = ?1", params![id1], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fts_left, 0);
+
+        // Orphan image returned on single delete.
+        assert_eq!(db.delete_item(img1).unwrap(), Some("himg_tx".to_string()));
+
+        // Clear unpinned clears items_fts for deleted rows too.
+        let _ = db.clear_unpinned().unwrap();
+        let fts_beta: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM items_fts WHERE item_id = ?1", params![id2], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fts_beta, 0);
+
         let _ = std::fs::remove_file(path);
     }
 }

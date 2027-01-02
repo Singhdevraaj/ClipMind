@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fs;
-use std::io::Cursor;
+use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 
 use image::{DynamicImage, ImageFormat, RgbaImage};
@@ -32,6 +32,8 @@ impl ImageStore {
         let thumbs_dir = base_dir.join("thumbnails");
         ensure_private_dir(&images_dir)?;
         ensure_private_dir(&thumbs_dir)?;
+        cleanup_stale_tmp_files(&images_dir);
+        cleanup_stale_tmp_files(&thumbs_dir);
         Ok(Self {
             images_dir,
             thumbs_dir,
@@ -74,13 +76,20 @@ impl ImageStore {
         let width = decoded.width();
         let height = decoded.height();
 
-        if !full_path.exists() {
-            fs::write(&full_path, png_bytes)
-                .map_err(|e| format!("Failed to save PNG image: {e}"))?;
+        let full_ok = fs::metadata(&full_path).is_ok_and(|m| m.len() > 0);
+        if !full_ok {
+            write_atomic(&full_path, png_bytes)?;
         }
-        if !thumb_path.exists() {
+        let thumb_ok = fs::metadata(&thumb_path).is_ok_and(|m| m.len() > 0);
+        if !thumb_ok {
             let thumb = decoded.thumbnail(THUMB_MAX_WIDTH, THUMB_MAX_HEIGHT);
-            let _ = thumb.save_with_format(&thumb_path, ImageFormat::Png);
+            let mut thumb_bytes = Vec::new();
+            if thumb
+                .write_to(&mut Cursor::new(&mut thumb_bytes), ImageFormat::Png)
+                .is_ok()
+            {
+                let _ = write_atomic(&thumb_path, &thumb_bytes);
+            }
         }
 
         Ok(StoredImage {
@@ -99,13 +108,23 @@ impl ImageStore {
         let full_path = self.image_path(&hash);
         let thumb_path = self.thumb_path(&hash);
 
-        let existing_size = fs::metadata(&full_path).ok().map(|m| m.len() as usize);
+        let existing_size = fs::metadata(&full_path)
+            .ok()
+            .map(|m| m.len() as usize)
+            .filter(|&len| len > 0);
         if let Some(size) = existing_size {
-            if !thumb_path.exists() {
+            let thumb_ok = fs::metadata(&thumb_path).is_ok_and(|m| m.len() > 0);
+            if !thumb_ok {
                 if let Some(img) = RgbaImage::from_raw(width, height, rgba) {
                     let thumb =
                         DynamicImage::ImageRgba8(img).thumbnail(THUMB_MAX_WIDTH, THUMB_MAX_HEIGHT);
-                    let _ = thumb.save_with_format(&thumb_path, ImageFormat::Png);
+                    let mut thumb_bytes = Vec::new();
+                    if thumb
+                        .write_to(&mut Cursor::new(&mut thumb_bytes), ImageFormat::Png)
+                        .is_ok()
+                    {
+                        let _ = write_atomic(&thumb_path, &thumb_bytes);
+                    }
                 }
             }
             return Ok(StoredImage {
@@ -133,12 +152,18 @@ impl ImageStore {
             ));
         }
 
-        fs::write(&full_path, &png_bytes)
-            .map_err(|e| format!("Failed to save PNG image: {e}"))?;
+        write_atomic(&full_path, &png_bytes)?;
 
-        if !thumb_path.exists() {
+        let thumb_ok = fs::metadata(&thumb_path).is_ok_and(|m| m.len() > 0);
+        if !thumb_ok {
             let thumb = dynamic.thumbnail(THUMB_MAX_WIDTH, THUMB_MAX_HEIGHT);
-            let _ = thumb.save_with_format(&thumb_path, ImageFormat::Png);
+            let mut thumb_bytes = Vec::new();
+            if thumb
+                .write_to(&mut Cursor::new(&mut thumb_bytes), ImageFormat::Png)
+                .is_ok()
+            {
+                let _ = write_atomic(&thumb_path, &thumb_bytes);
+            }
         }
 
         Ok(StoredImage {
@@ -237,4 +262,80 @@ fn dir_size(dir: &Path) -> u64 {
         .filter(|m| m.is_file())
         .map(|m| m.len())
         .sum()
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let tmp = path.with_extension("png.tmp");
+    {
+        let mut f = fs::File::create(&tmp)
+            .map_err(|e| format!("Failed to create temp image file: {e}"))?;
+        f.write_all(bytes)
+            .and_then(|_| f.sync_all())
+            .map_err(|e| {
+                let _ = fs::remove_file(&tmp);
+                format!("Failed to write temp image file: {e}")
+            })?;
+    }
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("Failed to finalize image file: {e}")
+    })
+}
+
+fn cleanup_stale_tmp_files(dir: &Path) {
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file()
+                && path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| ext == "tmp")
+            {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_image_write_repairs_zero_byte_and_cleans_stale_tmp() {
+        let base = std::env::temp_dir().join(format!(
+            "clipmind-imgstore-test-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let store = ImageStore::new(&base).unwrap();
+        let stale_tmp = base.join("images").join("leftover.png.tmp");
+        fs::write(&stale_tmp, b"partial").unwrap();
+
+        // Re-opening cleans up stale `.tmp` files.
+        let store = ImageStore::new(&base).unwrap();
+        assert!(!stale_tmp.exists());
+
+        // Build a valid 2x2 PNG.
+        let img = RgbaImage::from_pixel(2, 2, image::Rgba([10, 120, 220, 255]));
+        let mut png = Vec::new();
+        DynamicImage::ImageRgba8(img)
+            .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
+            .unwrap();
+        let hash = sha256_bytes(&png);
+
+        // Simulate a prior crash leaving a 0-byte truncated file at the final hash path.
+        fs::write(store.image_path(&hash), b"").unwrap();
+        fs::write(store.thumb_path(&hash), b"").unwrap();
+
+        let stored = store.save_png_bytes(&png).unwrap();
+        assert_eq!(stored.width, 2);
+        assert_eq!(stored.height, 2);
+        assert_eq!(fs::read(store.image_path(&hash)).unwrap(), png);
+        assert!(fs::metadata(store.thumb_path(&hash)).unwrap().len() > 0);
+        assert!(!store.image_path(&hash).with_extension("png.tmp").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

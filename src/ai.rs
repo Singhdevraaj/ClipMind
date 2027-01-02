@@ -5,11 +5,12 @@
 //! - AI is **Off** by default — zero network calls ever happen unless explicitly configured and clicked.
 //! - API keys are stored in macOS Keychain (never in SQLite) or session memory on non-macOS systems.
 
-use std::io::Write;
-use std::process::{Command, Stdio};
+use std::time::Duration;
+use std::process::Command;
 
 use serde_json::{json, Value};
 
+use crate::macos::run_command_with_timeout;
 use crate::models::AiProvider;
 
 const MAX_AI_INPUT_CHARS: usize = 16_000;
@@ -35,15 +36,17 @@ fn http_get_json(url: &str, timeout_secs: u32) -> Result<Value, String> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let output = cmd
-        .args([
+    let output = run_command_with_timeout(
+        cmd.args([
             "-sS",
             "--max-time",
             &timeout_secs.to_string(),
             url,
-        ])
-        .output()
-        .map_err(|e| format!("Failed to launch curl: {e}"))?;
+        ]),
+        None,
+        Duration::from_secs(u64::from(timeout_secs).saturating_add(5)),
+    )
+    .map_err(|e| format!("Failed to run curl: {e}"))?;
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
         return Err(format!("Network request failed: {}", err.trim()));
@@ -106,29 +109,12 @@ fn http_post_json(
         None
     };
 
-    let mut child = match cmd
-        .args(&args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            if let Some(p) = temp_cfg_path {
-                let _ = std::fs::remove_file(p);
-            }
-            return Err(format!("Failed to launch curl: {e}"));
-        }
-    };
-
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(&body_bytes);
-    }
-
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("Failed to wait for curl: {e}"));
+    let output = run_command_with_timeout(
+        cmd.args(&args),
+        Some(&body_bytes),
+        Duration::from_secs(u64::from(timeout_secs).saturating_add(5)),
+    )
+    .map_err(|e| format!("Failed to run curl: {e}"));
     if let Some(p) = temp_cfg_path {
         let _ = std::fs::remove_file(p);
     }
@@ -345,13 +331,27 @@ fn call_openai_compatible(
 // Secure API key storage (macOS Keychain; never written to SQLite!)
 // ---------------------------------------------------------------------------
 
+/// Formats an interactive `security -i` command line for stdin so API keys
+/// never appear in OS process argument lists (`ps`).
+fn format_security_add_command(service: &str, account: &str, key: &str) -> Result<String, String> {
+    if key.contains('\n') || key.contains('\r') || key.contains('\0') {
+        return Err("API key must not contain newline or NUL characters.".to_string());
+    }
+    let escape = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    Ok(format!(
+        "add-generic-password -U -s \"{}\" -a \"{}\" -w \"{}\"\n",
+        escape(service),
+        escape(account),
+        escape(key)
+    ))
+}
+
 #[cfg(target_os = "macos")]
 pub fn load_api_key(provider: AiProvider) -> String {
     let account = provider.as_str();
-    let out = std::process::Command::new("security")
-        .args(["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", account, "-w"])
-        .output();
-    match out {
+    let mut cmd = std::process::Command::new("security");
+    cmd.args(["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", account, "-w"]);
+    match run_command_with_timeout(&mut cmd, None, Duration::from_secs(10)) {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
         _ => String::new(),
     }
@@ -369,20 +369,12 @@ pub fn save_api_key(provider: AiProvider, key: &str) -> Result<(), String> {
     if trimmed.is_empty() {
         return clear_api_key(provider);
     }
-    let status = std::process::Command::new("security")
-        .args([
-            "add-generic-password",
-            "-U",
-            "-s",
-            KEYCHAIN_SERVICE,
-            "-a",
-            account,
-            "-w",
-            trimmed,
-        ])
-        .status()
+    let line = format_security_add_command(KEYCHAIN_SERVICE, account, trimmed)?;
+    let mut cmd = std::process::Command::new("security");
+    cmd.arg("-i");
+    let output = run_command_with_timeout(&mut cmd, Some(line.as_bytes()), Duration::from_secs(10))
         .map_err(|e| format!("Failed to access macOS Keychain: {e}"))?;
-    if status.success() {
+    if output.status.success() {
         Ok(())
     } else {
         Err("macOS Keychain rejected saving the API key.".to_string())
@@ -397,9 +389,9 @@ pub fn save_api_key(_provider: AiProvider, _key: &str) -> Result<(), String> {
 #[cfg(target_os = "macos")]
 pub fn clear_api_key(provider: AiProvider) -> Result<(), String> {
     let account = provider.as_str();
-    let _ = std::process::Command::new("security")
-        .args(["delete-generic-password", "-s", KEYCHAIN_SERVICE, "-a", account])
-        .output();
+    let mut cmd = std::process::Command::new("security");
+    cmd.args(["delete-generic-password", "-s", KEYCHAIN_SERVICE, "-a", account]);
+    let _ = run_command_with_timeout(&mut cmd, None, Duration::from_secs(10));
     Ok(())
 }
 
@@ -591,5 +583,16 @@ mod tests {
         let sum = quick_summary(sample, 2);
         assert_eq!(sum.lines().count(), 2);
         assert!(sum.contains("ClipMind"));
+    }
+
+    #[test]
+    fn format_security_add_command_escapes_and_rejects_newlines() {
+        let cmd = format_security_add_command("svc", "gemini", "a\"b\\c").unwrap();
+        assert_eq!(
+            cmd,
+            "add-generic-password -U -s \"svc\" -a \"gemini\" -w \"a\\\"b\\\\c\"\n"
+        );
+        assert!(format_security_add_command("svc", "gemini", "bad\nkey").is_err());
+        assert!(format_security_add_command("svc", "gemini", "bad\rkey").is_err());
     }
 }

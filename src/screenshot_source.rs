@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 use notify::event::ModifyKind;
 use notify::{recommended_watcher, Event, EventKind, RecursiveMode, Watcher};
 
+use crate::macos::run_command_with_timeout;
+
 pub const XATTR_IS_SCREEN_CAPTURE: &str = "com.apple.metadata:kMDItemIsScreenCapture";
 pub const XATTR_WHERE_FROMS: &str = "com.apple.metadata:kMDItemWhereFroms";
 
@@ -38,10 +40,9 @@ pub fn resolve_screenshot_dir() -> Option<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from)?;
 
     if cfg!(target_os = "macos") {
-        if let Ok(output) = Command::new("defaults")
-            .args(["read", "com.apple.screencapture", "location"])
-            .output()
-        {
+        let mut cmd = Command::new("defaults");
+        cmd.args(["read", "com.apple.screencapture", "location"]);
+        if let Ok(output) = run_command_with_timeout(&mut cmd, None, Duration::from_secs(2)) {
             if output.status.success() {
                 let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
                 if !raw.is_empty() {
@@ -295,9 +296,9 @@ pub fn capture_active_source() -> SourceContext {
 }
 
 fn run_osascript(script: &str) -> Result<String, String> {
-    let output = Command::new("osascript")
-        .args(["-e", script])
-        .output()
+    let mut cmd = Command::new("osascript");
+    cmd.args(["-e", script]);
+    let output = run_command_with_timeout(&mut cmd, None, Duration::from_secs(3))
         .map_err(|e| format!("Failed to invoke osascript: {e}"))?;
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())

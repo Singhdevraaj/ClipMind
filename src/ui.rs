@@ -24,7 +24,7 @@ use crate::models::{
     SearchHit, StorageStats, ThemeMode, UiTab, DEFAULT_SHORTCUT, MAX_ITEM_BYTES, MAX_MAX_ITEMS,
     MIN_MAX_ITEMS,
 };
-use crate::backup::{self, VerifiedRestore};
+use crate::backup::{self, BackupSummary, VerifiedRestore};
 use crate::nl_search;
 use crate::ocr;
 use crate::related::{self, CollectionSuggestion, RelatedCluster};
@@ -232,6 +232,12 @@ impl SmartBoard {
     }
 }
 
+enum BackupTaskResult {
+    Created(Result<BackupSummary, String>),
+    Verified(Result<VerifiedRestore, String>),
+    Staged(Result<(), String>),
+}
+
 enum CardAction {
     Copy(usize),
     CopyKeepOpen(usize),
@@ -360,6 +366,8 @@ pub struct ClipMindApp {
     restore_password: String,
     restore_path_input: String,
     backup_status: Option<(bool, String)>,
+    backup_busy: bool,
+    backup_results: Arc<Mutex<Vec<BackupTaskResult>>>,
     pending_restore: Option<VerifiedRestore>,
     tab: UiTab,
     search: String,
@@ -580,6 +588,8 @@ impl ClipMindApp {
                 classification_cache.insert(item.id, (item.content_hash.clone(), cls));
             }
         }
+        let backup_results: Arc<Mutex<Vec<BackupTaskResult>>> =
+            Arc::new(Mutex::new(Vec::new()));
         let smart_board_counts = compute_smart_board_counts(&items);
         let all_items_cache = items.clone();
 
@@ -638,6 +648,8 @@ impl ClipMindApp {
             restore_password: String::new(),
             restore_path_input: String::new(),
             backup_status: None,
+            backup_busy: false,
+            backup_results,
             pending_restore: None,
             tab: UiTab::History,
             search: String::new(),
@@ -1384,6 +1396,62 @@ impl ClipMindApp {
                         ctx.request_repaint();
                     }
                 }
+            }
+        }
+
+        // Drain completed background backup/restore operations.
+        let finished_backup: Vec<BackupTaskResult> = self
+            .backup_results
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default();
+        for res in finished_backup {
+            self.backup_busy = false;
+            match res {
+                BackupTaskResult::Created(Ok(summary)) => {
+                    self.restore_path_input = summary.path.to_string_lossy().to_string();
+                    self.backup_status = Some((
+                        true,
+                        format!(
+                            "Saved encrypted backup ({}) — {}",
+                            format_bytes_u64(summary.bytes),
+                            summary.path.display()
+                        ),
+                    ));
+                    if let Some(parent) = summary.path.parent() {
+                        macos::reveal_folder(parent);
+                    }
+                }
+                BackupTaskResult::Created(Err(err)) => {
+                    self.backup_status = Some((false, err));
+                }
+                BackupTaskResult::Verified(Ok(verified)) => {
+                    self.backup_status = Some((
+                        true,
+                        format!(
+                            "Integrity OK! Backup contains {} items. Click Confirm Restore to apply.",
+                            verified.item_count
+                        ),
+                    ));
+                    self.pending_restore = Some(verified);
+                }
+                BackupTaskResult::Verified(Err(err)) => {
+                    self.pending_restore = None;
+                    self.backup_status = Some((false, err));
+                }
+                BackupTaskResult::Staged(Ok(())) => {
+                    self.pending_restore = None;
+                    self.backup_status = Some((
+                        true,
+                        "Restore staged safely! Quit & reopen ClipMind to apply it (current DB will be saved as clipmind.db.pre-restore).".to_string(),
+                    ));
+                }
+                BackupTaskResult::Staged(Err(err)) => {
+                    self.backup_status = Some((false, err));
+                }
+            }
+            if self.window_visible {
+                ctx.request_repaint();
             }
         }
 
@@ -6433,7 +6501,17 @@ impl ClipMindApp {
                                             .hint_text("Min 4 chars"),
                                     );
                                     if ui
-                                        .add(secondary_button("Create Backup", p))
+                                        .add_enabled(
+                                            !self.backup_busy,
+                                            secondary_button(
+                                                if self.backup_busy {
+                                                    "Working…"
+                                                } else {
+                                                    "Create Backup"
+                                                },
+                                                p,
+                                            ),
+                                        )
                                         .clicked()
                                     {
                                         let dest = self
@@ -6445,30 +6523,22 @@ impl ClipMindApp {
                                                 chrono::Local::now().format("%Y%m%d-%H%M%S")
                                             ));
                                         self.history.flush();
-                                        match backup::create_encrypted_backup(
-                                            self.history.data_dir(),
-                                            &dest,
-                                            &self.backup_password,
-                                        ) {
-                                            Ok(summary) => {
-                                                self.restore_path_input =
-                                                    summary.path.to_string_lossy().to_string();
-                                                self.backup_status = Some((
-                                                    true,
-                                                    format!(
-                                                        "Saved encrypted backup ({}) — {}",
-                                                        format_bytes_u64(summary.bytes),
-                                                        summary.path.display()
-                                                    ),
-                                                ));
-                                                if let Some(parent) = summary.path.parent() {
-                                                    macos::reveal_folder(parent);
-                                                }
+                                        let data_dir = self.history.data_dir().to_path_buf();
+                                        let password = self.backup_password.clone();
+                                        let queue = Arc::clone(&self.backup_results);
+                                        let ctx_bk = ctx.clone();
+                                        self.backup_busy = true;
+                                        self.backup_status =
+                                            Some((true, "Creating encrypted backup…".to_string()));
+                                        std::thread::spawn(move || {
+                                            let res = backup::create_encrypted_backup(
+                                                &data_dir, &dest, &password,
+                                            );
+                                            if let Ok(mut q) = queue.lock() {
+                                                q.push(BackupTaskResult::Created(res));
                                             }
-                                            Err(err) => {
-                                                self.backup_status = Some((false, err));
-                                            }
-                                        }
+                                            ctx_bk.request_repaint();
+                                        });
                                     }
                                 });
 
@@ -6487,31 +6557,29 @@ impl ClipMindApp {
                                             .hint_text("Backup password"),
                                     );
                                     if ui
-                                        .add(secondary_button("Verify Backup", p))
+                                        .add_enabled(
+                                            !self.backup_busy,
+                                            secondary_button("Verify Backup", p),
+                                        )
                                         .clicked()
                                     {
-                                        let path = std::path::Path::new(
+                                        let path = std::path::PathBuf::from(
                                             self.restore_path_input.trim(),
                                         );
-                                        match backup::verify_and_stage_restore(
-                                            path,
-                                            &self.restore_password,
-                                        ) {
-                                            Ok(verified) => {
-                                                self.backup_status = Some((
-                                                    true,
-                                                    format!(
-                                                        "Integrity OK! Backup contains {} items. Click Confirm Restore to apply.",
-                                                        verified.item_count
-                                                    ),
-                                                ));
-                                                self.pending_restore = Some(verified);
+                                        let password = self.restore_password.clone();
+                                        let queue = Arc::clone(&self.backup_results);
+                                        let ctx_bk = ctx.clone();
+                                        self.backup_busy = true;
+                                        self.backup_status =
+                                            Some((true, "Verifying encrypted backup…".to_string()));
+                                        std::thread::spawn(move || {
+                                            let res =
+                                                backup::verify_and_stage_restore(&path, &password);
+                                            if let Ok(mut q) = queue.lock() {
+                                                q.push(BackupTaskResult::Verified(res));
                                             }
-                                            Err(err) => {
-                                                self.pending_restore = None;
-                                                self.backup_status = Some((false, err));
-                                            }
-                                        }
+                                            ctx_bk.request_repaint();
+                                        });
                                     }
                                 });
 
@@ -6519,7 +6587,8 @@ impl ClipMindApp {
                                     ui.add_space(6.0);
                                     ui.horizontal(|ui| {
                                         if ui
-                                            .add(
+                                            .add_enabled(
+                                                !self.backup_busy,
                                                 egui::Button::new(
                                                     RichText::new(format!(
                                                         "Confirm Restore ({} items)",
@@ -6534,21 +6603,25 @@ impl ClipMindApp {
                                             )
                                             .clicked()
                                         {
-                                            match backup::stage_pending_restore(
-                                                &verified.staging_dir,
-                                                self.history.data_dir(),
-                                            ) {
-                                                Ok(()) => {
-                                                    self.pending_restore = None;
-                                                    self.backup_status = Some((
-                                                        true,
-                                                        "Restore staged safely! Quit & reopen ClipMind to apply it (current DB will be saved as clipmind.db.pre-restore).".to_string(),
-                                                    ));
+                                            let staging_dir = verified.staging_dir.clone();
+                                            let data_dir = self.history.data_dir().to_path_buf();
+                                            let queue = Arc::clone(&self.backup_results);
+                                            let ctx_bk = ctx.clone();
+                                            self.backup_busy = true;
+                                            self.backup_status = Some((
+                                                true,
+                                                "Staging verified restore…".to_string(),
+                                            ));
+                                            std::thread::spawn(move || {
+                                                let res = backup::stage_pending_restore(
+                                                    &staging_dir,
+                                                    &data_dir,
+                                                );
+                                                if let Ok(mut q) = queue.lock() {
+                                                    q.push(BackupTaskResult::Staged(res));
                                                 }
-                                                Err(err) => {
-                                                    self.backup_status = Some((false, err));
-                                                }
-                                            }
+                                                ctx_bk.request_repaint();
+                                            });
                                         }
                                         if ui.add(secondary_button("Cancel", p)).clicked() {
                                             if let Some(parent) = verified.staging_dir.parent() {

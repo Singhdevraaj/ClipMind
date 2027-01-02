@@ -664,9 +664,113 @@ pub fn pasteboard_has_concealed_marker() -> bool {
     false
 }
 
+/// Runs a subprocess with optional stdin payload and a hard wall-clock timeout.
+/// Drains stdout and stderr concurrently so large outputs can never deadlock pipes,
+/// and kills the child process if it exceeds `timeout`.
+pub fn run_command_with_timeout(
+    cmd: &mut Command,
+    stdin_bytes: Option<&[u8]>,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output, String> {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+    use std::time::Instant;
+
+    cmd.stdin(if stdin_bytes.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn subprocess: {e}"))?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    if let Some(bytes) = stdin_bytes {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(bytes);
+            let _ = stdin.flush();
+        }
+    }
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_thread.join();
+                    let _ = stderr_thread.join();
+                    return Err(format!(
+                        "Command timed out after {:.1}s",
+                        timeout.as_secs_f32()
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_thread.join();
+                let _ = stderr_thread.join();
+                return Err(format!("Failed waiting for subprocess: {e}"));
+            }
+        }
+    };
+
+    let stdout = stdout_thread.join().unwrap_or_default();
+    let stderr = stderr_thread.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_timeout_kills_hung_process_and_pipes_stdin() {
+        let mut hung = Command::new("/bin/sleep");
+        hung.arg("5");
+        let t0 = std::time::Instant::now();
+        let res = run_command_with_timeout(&mut hung, None, std::time::Duration::from_millis(150));
+        assert!(res.is_err());
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2));
+
+        let mut echo_cmd = Command::new("/bin/cat");
+        let out = run_command_with_timeout(
+            &mut echo_cmd,
+            Some(b"hello-stdin"),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"hello-stdin");
+    }
 
     #[test]
     fn concealed_and_transient_pasteboard_markers_detected() {

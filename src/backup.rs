@@ -14,10 +14,11 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
-use crate::macos::ensure_private_dir;
+use crate::macos::{ensure_private_dir, run_command_with_timeout};
 
 const BACKUP_MAGIC: &[u8; 12] = b"CLIPMIND_BK1";
 // OpenSSL/LibreSSL `enc -S` expects an 8-byte (16 hex char) salt.
@@ -74,17 +75,17 @@ pub fn create_encrypted_backup(
     }
 
     let archive_path = work_dir.join("bundle.tar.gz");
-    let tar_status = Command::new("/usr/bin/tar")
-        .args([
-            "-czf",
-            archive_path.to_str().ok_or("Invalid archive path")?,
-            "-C",
-            stage.to_str().ok_or("Invalid staging path")?,
-            ".",
-        ])
-        .status()
+    let mut tar_cmd = Command::new("/usr/bin/tar");
+    tar_cmd.args([
+        "-czf",
+        archive_path.to_str().ok_or("Invalid archive path")?,
+        "-C",
+        stage.to_str().ok_or("Invalid staging path")?,
+        ".",
+    ]);
+    let tar_out = run_command_with_timeout(&mut tar_cmd, None, Duration::from_secs(60))
         .map_err(|e| format!("Failed to run tar: {e}"))?;
-    if !tar_status.success() {
+    if !tar_out.status.success() {
         let _ = fs::remove_dir_all(&work_dir);
         return Err("Failed to pack backup archive".to_string());
     }
@@ -94,26 +95,26 @@ pub fn create_encrypted_backup(
     let enc_path = work_dir.join("cipher.bin");
     let salt_hex = to_hex(&salt);
 
-    let enc_status = Command::new("/usr/bin/openssl")
-        .args([
-            "enc",
-            "-aes-256-cbc",
-            "-pbkdf2",
-            "-iter",
-            "100000",
-            "-S",
-            &salt_hex,
-            "-pass",
-            &format!("file:{}", pass_file.display()),
-            "-in",
-            archive_path.to_str().ok_or("Invalid archive path")?,
-            "-out",
-            enc_path.to_str().ok_or("Invalid output path")?,
-        ])
-        .status()
+    let mut enc_cmd = Command::new("/usr/bin/openssl");
+    enc_cmd.args([
+        "enc",
+        "-aes-256-cbc",
+        "-pbkdf2",
+        "-iter",
+        "100000",
+        "-S",
+        &salt_hex,
+        "-pass",
+        &format!("file:{}", pass_file.display()),
+        "-in",
+        archive_path.to_str().ok_or("Invalid archive path")?,
+        "-out",
+        enc_path.to_str().ok_or("Invalid output path")?,
+    ]);
+    let enc_out = run_command_with_timeout(&mut enc_cmd, None, Duration::from_secs(60))
         .map_err(|e| format!("Failed to launch openssl: {e}"))?;
     let _ = fs::remove_file(&pass_file);
-    if !enc_status.success() {
+    if !enc_out.status.success() {
         let _ = fs::remove_dir_all(&work_dir);
         return Err("Encryption failed".to_string());
     }
@@ -189,41 +190,41 @@ pub fn verify_and_stage_restore(
     fs::write(&enc_path, ciphertext).map_err(|e| format!("Failed staging ciphertext: {e}"))?;
 
     let pass_file = write_ephemeral_secret(&work_dir, password)?;
-    let dec_status = Command::new("/usr/bin/openssl")
-        .args([
-            "enc",
-            "-d",
-            "-aes-256-cbc",
-            "-pbkdf2",
-            "-iter",
-            "100000",
-            "-S",
-            &to_hex(salt),
-            "-pass",
-            &format!("file:{}", pass_file.display()),
-            "-in",
-            enc_path.to_str().ok_or("Invalid cipher path")?,
-            "-out",
-            tar_path.to_str().ok_or("Invalid archive path")?,
-        ])
-        .status()
+    let mut dec_cmd = Command::new("/usr/bin/openssl");
+    dec_cmd.args([
+        "enc",
+        "-d",
+        "-aes-256-cbc",
+        "-pbkdf2",
+        "-iter",
+        "100000",
+        "-S",
+        &to_hex(salt),
+        "-pass",
+        &format!("file:{}", pass_file.display()),
+        "-in",
+        enc_path.to_str().ok_or("Invalid cipher path")?,
+        "-out",
+        tar_path.to_str().ok_or("Invalid archive path")?,
+    ]);
+    let dec_out = run_command_with_timeout(&mut dec_cmd, None, Duration::from_secs(60))
         .map_err(|e| format!("Failed launching openssl: {e}"))?;
     let _ = fs::remove_file(&pass_file);
-    if !dec_status.success() {
+    if !dec_out.status.success() {
         let _ = fs::remove_dir_all(&work_dir);
         return Err("Decryption failed".to_string());
     }
 
-    let tar_status = Command::new("/usr/bin/tar")
-        .args([
-            "-xzf",
-            tar_path.to_str().ok_or("Invalid archive path")?,
-            "-C",
-            staging_dir.to_str().ok_or("Invalid staging path")?,
-        ])
-        .status()
+    let mut tar_cmd = Command::new("/usr/bin/tar");
+    tar_cmd.args([
+        "-xzf",
+        tar_path.to_str().ok_or("Invalid archive path")?,
+        "-C",
+        staging_dir.to_str().ok_or("Invalid staging path")?,
+    ]);
+    let tar_out = run_command_with_timeout(&mut tar_cmd, None, Duration::from_secs(60))
         .map_err(|e| format!("Failed launching tar: {e}"))?;
-    if !tar_status.success() {
+    if !tar_out.status.success() {
         let _ = fs::remove_dir_all(&work_dir);
         return Err("Backup archive failed to extract".to_string());
     }
@@ -324,9 +325,9 @@ pub fn apply_staged_restore(staging_dir: &Path, data_dir: &Path) -> Result<(), S
 }
 
 fn random_salt() -> Result<Vec<u8>, String> {
-    let output = Command::new("/usr/bin/openssl")
-        .args(["rand", &SALT_LEN.to_string()])
-        .output()
+    let mut cmd = Command::new("/usr/bin/openssl");
+    cmd.args(["rand", &SALT_LEN.to_string()]);
+    let output = run_command_with_timeout(&mut cmd, None, Duration::from_secs(10))
         .map_err(|e| format!("Failed generating random salt: {e}"))?;
     if !output.status.success() || output.stdout.len() != SALT_LEN {
         return Err("Failed generating cryptographic salt".to_string());

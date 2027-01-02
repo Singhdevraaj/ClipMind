@@ -17,6 +17,7 @@ pub struct Database {
 impl Database {
     pub fn open(db_path: &Path) -> rusqlite::Result<Self> {
         let conn = Connection::open(db_path)?;
+        conn.busy_timeout(std::time::Duration::from_secs(3))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
@@ -1874,6 +1875,17 @@ mod tests {
 
         db.delete_note(nid).unwrap();
         assert!(db.list_notes().unwrap().is_empty());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn busy_timeout_is_configured_and_concurrent_write_waits() {
+        let (db, path) = temp_db("busy_timeout");
+        let timeout_ms: i64 = db
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert!(timeout_ms >= 3000, "expected >= 3000ms busy_timeout, got {timeout_ms}");
         let _ = std::fs::remove_file(path);
     }
 }

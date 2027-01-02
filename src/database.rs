@@ -646,12 +646,17 @@ impl Database {
         Ok(kept)
     }
 
-    fn is_image_hash_referenced(&self, hash: &str) -> rusqlite::Result<bool> {
+    pub fn is_image_hash_referenced(&self, hash: &str) -> rusqlite::Result<bool> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT COUNT(*) FROM items WHERE kind = 'image' AND content_hash = ?1",
         )?;
         let count: i64 = stmt.query_row(params![hash], |row| row.get(0))?;
         Ok(count > 0)
+    }
+
+    #[cfg(test)]
+    pub fn exec_for_test(&self, sql: &str) {
+        let _ = self.conn.execute_batch(sql);
     }
 
     pub fn get_setting(&self, key: &str) -> rusqlite::Result<Option<String>> {

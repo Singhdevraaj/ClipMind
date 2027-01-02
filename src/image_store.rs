@@ -309,7 +309,7 @@ mod tests {
             std::process::id(),
             chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
         ));
-        let store = ImageStore::new(&base).unwrap();
+        let _store = ImageStore::new(&base).unwrap();
         let stale_tmp = base.join("images").join("leftover.png.tmp");
         fs::write(&stale_tmp, b"partial").unwrap();
 

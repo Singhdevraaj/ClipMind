@@ -668,52 +668,77 @@ impl HistoryManager {
         }
 
         let content = match clipboard.read() {
-            ReadOutcome::Content(c) => {
-                self.last_change_count = current;
-                self.pending_change_count = None;
-                self.pending_retries = 0;
-                c
-            }
+            ReadOutcome::Content(c) => c,
             ReadOutcome::Oversized => {
                 // Skip items over 10 MB immediately without retrying.
-                self.last_change_count = current;
-                self.pending_change_count = None;
-                self.pending_retries = 0;
+                self.mark_change_consumed(current);
                 return PollResult::None;
             }
             ReadOutcome::NotReady => {
-                self.pending_retries = self.pending_retries.saturating_add(1);
-                if self.pending_retries >= MAX_PASTEBOARD_RETRIES {
-                    self.last_change_count = current;
-                    self.pending_change_count = None;
-                    self.pending_retries = 0;
-                }
+                self.record_retry_or_consume(current);
                 return PollResult::None;
             }
         };
 
+        self.persist_clipboard_content(content, current, max_items, auto_skip_secrets)
+    }
+
+    fn mark_change_consumed(&mut self, current: isize) {
+        self.last_change_count = current;
+        self.pending_change_count = None;
+        self.pending_retries = 0;
+    }
+
+    fn record_retry_or_consume(&mut self, current: isize) {
+        self.pending_retries = self.pending_retries.saturating_add(1);
+        if self.pending_retries >= MAX_PASTEBOARD_RETRIES {
+            self.mark_change_consumed(current);
+        }
+    }
+
+    /// Persists read clipboard content atomically relative to `last_change_count`:
+    /// - Advances `last_change_count` ONLY after DB save succeeds (or dedup / skip).
+    /// - Retries transient DB/disk errors up to `MAX_PASTEBOARD_RETRIES`.
+    /// - Rolls back any newly written PNG + thumbnail if the DB insert fails so no orphans leak.
+    pub(crate) fn persist_clipboard_content(
+        &mut self,
+        content: ClipboardContent,
+        current: isize,
+        max_items: usize,
+        auto_skip_secrets: bool,
+    ) -> PollResult {
         let now = Utc::now().timestamp();
         let latest = self.db.latest_hash().ok().flatten();
 
         let result = match content {
             ClipboardContent::Text(text) => {
                 if auto_skip_secrets && classifier::classify_text(&text).secret.is_some() {
+                    self.mark_change_consumed(current);
                     return PollResult::SkippedSecret;
                 }
                 let hash = sha256_text(&text);
                 if latest.as_deref() == Some(hash.as_str()) {
+                    self.mark_change_consumed(current);
                     return PollResult::None;
                 }
                 match self.db.insert_text(&text, &hash, now) {
-                    Ok(id) => PollResult::SavedText(id),
-                    Err(_) => PollResult::None,
+                    Ok(id) => {
+                        self.mark_change_consumed(current);
+                        PollResult::SavedText(id)
+                    }
+                    Err(_) => {
+                        self.record_retry_or_consume(current);
+                        return PollResult::None;
+                    }
                 }
             }
             ClipboardContent::ImagePng(png_bytes) => {
                 let hash = sha256_bytes(&png_bytes);
                 if latest.as_deref() == Some(hash.as_str()) {
+                    self.mark_change_consumed(current);
                     return PollResult::None;
                 }
+                let existed_in_db = self.db.is_image_hash_referenced(&hash).unwrap_or(false);
                 match self.images.save_png_bytes(&png_bytes) {
                     Ok(stored) => match self.db.insert_image(
                         &stored.hash,
@@ -722,10 +747,22 @@ impl HistoryManager {
                         stored.png_byte_size,
                         now,
                     ) {
-                        Ok(id) => PollResult::SavedImage(id, self.images.image_path(&stored.hash)),
-                        Err(_) => PollResult::None,
+                        Ok(id) => {
+                            self.mark_change_consumed(current);
+                            PollResult::SavedImage(id, self.images.image_path(&stored.hash))
+                        }
+                        Err(_) => {
+                            if !existed_in_db {
+                                self.images.delete(&stored.hash);
+                            }
+                            self.record_retry_or_consume(current);
+                            return PollResult::None;
+                        }
                     },
-                    Err(_) => PollResult::None,
+                    Err(_) => {
+                        self.record_retry_or_consume(current);
+                        return PollResult::None;
+                    }
                 }
             }
             ClipboardContent::Image {
@@ -735,8 +772,10 @@ impl HistoryManager {
             } => {
                 let hash = ImageStore::hash_rgba(width, height, &rgba);
                 if latest.as_deref() == Some(hash.as_str()) {
+                    self.mark_change_consumed(current);
                     return PollResult::None;
                 }
+                let existed_in_db = self.db.is_image_hash_referenced(&hash).unwrap_or(false);
                 match self.images.save_rgba(width, height, rgba) {
                     Ok(stored) => match self.db.insert_image(
                         &stored.hash,
@@ -745,10 +784,22 @@ impl HistoryManager {
                         stored.png_byte_size,
                         now,
                     ) {
-                        Ok(id) => PollResult::SavedImage(id, self.images.image_path(&stored.hash)),
-                        Err(_) => PollResult::None,
+                        Ok(id) => {
+                            self.mark_change_consumed(current);
+                            PollResult::SavedImage(id, self.images.image_path(&stored.hash))
+                        }
+                        Err(_) => {
+                            if !existed_in_db {
+                                self.images.delete(&stored.hash);
+                            }
+                            self.record_retry_or_consume(current);
+                            return PollResult::None;
+                        }
                     },
-                    Err(_) => PollResult::None,
+                    Err(_) => {
+                        self.record_retry_or_consume(current);
+                        return PollResult::None;
+                    }
                 }
             }
         };
@@ -900,5 +951,111 @@ impl HistoryManager {
                 self.images.delete(&hash);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_persist_retries_and_rolls_back_orphan_image() {
+        let dir = std::env::temp_dir().join(format!(
+            "clipmind-hist-rollback-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let mut hm = HistoryManager::open_at(dir.clone()).unwrap();
+        let initial_cc = hm.last_change_count;
+
+        // Build a small valid PNG.
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([20, 40, 200, 255]));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let hash = sha256_bytes(&png);
+
+        // Force a SQLite INSERT failure by holding an exclusive trigger error on items.
+        hm.db.exec_for_test("CREATE TRIGGER fail_insert BEFORE INSERT ON items BEGIN SELECT RAISE(ABORT, 'disk full'); END;");
+
+        let res = hm.persist_clipboard_content(
+            ClipboardContent::ImagePng(png.clone()),
+            initial_cc + 1,
+            100,
+            false,
+        );
+        assert!(matches!(res, PollResult::None));
+        // Must NOT have consumed the changeCount on the first failure!
+        assert_eq!(hm.last_change_count, initial_cc);
+        // Must NOT leave an orphaned PNG or thumbnail behind!
+        assert!(!hm.images.image_path(&hash).exists());
+        assert!(!hm.images.thumb_path(&hash).exists());
+
+        // Drop the trigger -> next retry saves cleanly and advances changeCount!
+        hm.db.exec_for_test("DROP TRIGGER fail_insert;");
+        let res2 = hm.persist_clipboard_content(
+            ClipboardContent::ImagePng(png),
+            initial_cc + 1,
+            100,
+            false,
+        );
+        assert!(matches!(res2, PollResult::SavedImage(_, _)));
+        assert_eq!(hm.last_change_count, initial_cc + 1);
+        assert!(hm.images.image_path(&hash).exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stress_test_1000_copies_no_crash_and_exact_limit() {
+        let dir = std::env::temp_dir().join(format!(
+            "clipmind-stress-1000-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let mut hm = HistoryManager::open_at(dir.clone()).unwrap();
+        let start_cc = hm.last_change_count;
+
+        // Pin 3 items first -> must survive all 1,000 subsequent copies!
+        let mut pinned_ids = Vec::new();
+        for p in 0..3 {
+            let res = hm.persist_clipboard_content(
+                ClipboardContent::Text(format!("pinned important note #{p}")),
+                start_cc + 1 + p,
+                100,
+                false,
+            );
+            if let PollResult::SavedText(id) = res {
+                hm.set_pinned(id, true);
+                pinned_ids.push(id);
+            }
+        }
+        assert_eq!(pinned_ids.len(), 3);
+
+        // Pump 1,000 unique copies through persist_clipboard_content with max_items = 100.
+        for i in 0..1000isize {
+            let text = format!("stress clipboard item #{i} payload data");
+            let res = hm.persist_clipboard_content(
+                ClipboardContent::Text(text),
+                start_cc + 10 + i,
+                100,
+                false,
+            );
+            assert!(matches!(res, PollResult::SavedText(_)));
+        }
+
+        // Exact limit: 100 unpinned + 3 pinned = 103 total!
+        let all = hm.list(HistoryFilter::All, "");
+        assert_eq!(all.len(), 103);
+        let pinned = hm.list(HistoryFilter::Pinned, "");
+        assert_eq!(pinned.len(), 3);
+        // Most recent copy (#999) must be preserved right after pinned items!
+        assert_eq!(
+            all[3].text_content.as_deref(),
+            Some("stress clipboard item #999 payload data")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
